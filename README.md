@@ -17,6 +17,23 @@ Outputs `out/target/product/Poke5S/OrangeFox-Unofficial-Poke5S.{img,zip}`.
 
 ---
 
+## 交接与后续开发
+
+**接手请先看 [`docs/HANDOFF.md`](docs/HANDOFF.md)** —— 当前进度、已修复的缺陷、
+剩余工作、EDL 救援流程、最短上手路径。其余专项文档见
+[`docs/README.md`](docs/README.md)：
+
+- [`docs/DISPLAY-NOTES.md`](docs/DISPLAY-NOTES.md) — EPDC / msm_drm 技术细节
+- [`docs/DECRYPT-NOTES.md`](docs/DECRYPT-NOTES.md) — FBEv2 解密链现状
+- [`docs/BUILD-ENV.md`](docs/BUILD-ENV.md) — 从零搭构建环境
+
+> 当前版本标记 `POKEFIX-drm-select-v104`。显示链路拓扑已与出厂一致，但
+> `buffer_fd` 登记与 `/data` 解密仍未完成，详见交接文档。
+
+以下为历次调试的详细记录（按时间顺序，保留原始分析过程）。
+
+---
+
 ## 1. Display: why DRM never opened
 
 ### Ground truth measured on the device (Android 11, 2026-12-16)
