@@ -1,5 +1,5 @@
 --- a/minuitwrp/graphics_drm.cpp	2026-12-16 18:12:50.744829417 +0800
-+++ b/minuitwrp/graphics_drm.cpp	2026-12-21 04:03:08.188184078 +0800
++++ b/minuitwrp/graphics_drm.cpp	2026-12-22 04:14:39.940366936 +0800
 @@ -15,6 +15,7 @@
   */
  
@@ -544,14 +544,14 @@
 -                    (connector->count_modes > 0))
 -                return connector;
 +        if (!connector) continue;
- 
++
 +        if ((connector->connector_type != type) ||
 +                (connector->connection != DRM_MODE_CONNECTED) ||
 +                (connector->count_modes <= 0)) {
 +            drmModeFreeConnector(connector);
 +            continue;
 +        }
-+
+ 
 +        score = connector_panel_score(connector);
 +        if (score > best_score) {
 +            if (best) drmModeFreeConnector(best);
@@ -605,7 +605,7 @@
                      drmModeRes *resources,
                      drmModeCrtc* main_crtc) {
      int i;
-@@ -357,18 +732,881 @@
+@@ -357,10 +732,913 @@
  
          connector = drmModeGetConnector(fd, resources->connectors[i]);
          crtc = find_crtc_for_connector(fd, resources, connector);
@@ -617,9 +617,9 @@
 +            drmModeFreeConnector(connector);
 +        if (crtc)
 +            drmModeFreeCrtc(crtc);
-     }
- }
- 
++    }
++}
++
 +
 +// ---- EPDC waveform update trigger (vendor mechanism) --------------------
 +//
@@ -1070,7 +1070,7 @@
 +    if (ret != 0) {
 +        printf("drm: DRM_CLIENT_CAP_ATOMIC failed (%d)\n", ret);
 +        return ret;
-+    }
+     }
 +    epdc_atomic_ready = 1;
 +    return 0;
 +}
@@ -1265,11 +1265,20 @@
 +    u.y = 0;
 +    u.w = EBC_WIDTH;
 +    u.h = EBC_HEIGHT;
-+    u.waveform = 255;      // full (GC16) refresh
-+    u.update_mode = 0;
++    // v105: these exact values were captured from the kernel's own log of the
++    // vendor SurfaceFlinger's accepted submit (palma2pro ebcrefresh.c, same Onyx
++    // EPDC driver lineage):
++    //   SET_EBC_SEND_UPDATE -- magic[1] [x=0 y=0 w=1648 h=824]!flags = 0x31000!
++    //   waveform_mode 2, update_mode 1, marker increments per submission.
++    // The old values (255 / 0 / marker const / flags 0) were out of range or
++    // silently ignored: waveform 255 is not a valid enum, flags 0 fails the
++    // driver's bit tests (bits 16/17/18), and a repeated marker collides with the
++    // in-flight one and leaves the panel mid-waveform (blank).
++    u.waveform = 2;        // 2 = ordinary composition / GC16 full flash
++    u.update_mode = 1;     // full pass
 +    u.marker = (uint32_t)(++epdc_marker);
 +    u.interval = 0;
-+    u.flags = 0;
++    u.flags = 0x31000;     // force-full, as observed from the vendor SF
 +
 +    ret = ioctl(ebc_fd, EBC_SUBMIT_UPDATE, &u);
 +    if (ret < 0) {
@@ -1346,24 +1355,80 @@
 +    //   +32 flag               (a2+2044)
 +    // The old code used uint64_t and shifted the geometry left by 16, so the
 +    // kernel saw enormous widths and rejected/dropped the update.
++    // v105: parameter values cross-checked against three independent sources
++    // (palma2pro epdcshim on the same Onyx EPDC driver lineage, its docs/11
++    // disassembly, and our own kernel analysis):
++    //   waveform_mode = 2   GC16 full flash (Onyx's own whole-screen choice)
++    //   update_mode   = 1   a full pass
++    //   flag          = 0x21000  accepted by the driver (0x31000 = force full,
++    //                            0x11000 observed on wake)
++    //   update_marker must be unique per submission; a repeated marker collides
++    //   with the in-flight one and leaves the panel mid-waveform (blank).
++    // v105: the EPDC update hook rejects any plane whose framebuffer size is not
++    // exactly the panel size (palma2pro docs/11: cmp against [crtc+0x1360/0x1364]).
++    // src_w/src_h here are the DSI timing (301x769), which is NOT the EPDC panel
++    // geometry (1024x758). Submit a full-panel rectangle in EPDC space instead of
++    // the CRTC timing, otherwise the hook silently skips and returns 0.
++    (void)src_w; (void)src_h;
 +    memset(parms, 0, sizeof(parms));
-+    parms[0] = 0;                       // x
-+    parms[1] = 0;                       // y
-+    parms[2] = (uint32_t)src_w;         // w
-+    parms[3] = (uint32_t)src_h;         // h
-+    parms[4] = 255;                     // waveform_mode: full (GC16) refresh
-+    parms[5] = 0;                       // update_mode
++    parms[0] = 0;                       // rect.x / left
++    parms[1] = 0;                       // rect.y / top
++    parms[2] = EBC_WIDTH;               // rect.w = 1024 (EPDC panel width)
++    parms[3] = EBC_HEIGHT;              // rect.h = 758  (EPDC panel height)
++    parms[4] = 2;                       // waveform_mode: 2 = GC16 full flash
++    parms[5] = 1;                       // update_mode: full pass
 +    parms[6] = (uint32_t)(++epdc_marker);
 +    parms[7] = 0;                       // temp
-+    parms[8] = 0;                       // flags
++    parms[8] = 0x21000;                 // flag
 +
 +    req = drmModeAtomicAlloc();
 +    if (!req)
 +        return -1;
 +
-+    // ROI must be present on BOTH the CRTC and the connector, or on neither.
-+    drmModeAtomicAddProperty(req, epdc_st.crtc_id, epdc_st.crtc_roi_prop, 0);
-+    drmModeAtomicAddProperty(req, epdc_st.conn_id, epdc_st.conn_roi_prop, 0);
++    // v105: ROI properties are resolved here rather than relied on from
++    // epdc_build_modeset(), which is skipped entirely when we adopt the kernel
++    // waveform framebuffer. Passing prop id 0 would add a bogus property.
++    // _sde_crtc_check_rois() requires both sides present or both absent.
++    {
++        uint32_t croi = epdc_st.crtc_roi_prop;
++        uint32_t nroi = epdc_st.conn_roi_prop;
++        if (!croi) {
++            drmModeObjectProperties *op = drmModeObjectGetProperties(
++                    drm_fd, epdc_st.crtc_id, DRM_MODE_OBJECT_CRTC);
++            if (op) {
++                for (uint32_t i = 0; i < op->count_props; i++) {
++                    drmModePropertyRes *pr = drmModeGetProperty(drm_fd,
++                                                               op->props[i]);
++                    if (pr && !strcmp(pr->name, "sde_drm_roi_v1"))
++                        croi = pr->prop_id;
++                    if (pr)
++                        drmModeFreeProperty(pr);
++                }
++                drmModeFreeObjectProperties(op);
++            }
++            epdc_st.crtc_roi_prop = croi;
++        }
++        if (!nroi) {
++            drmModeObjectProperties *op = drmModeObjectGetProperties(
++                    drm_fd, epdc_st.conn_id, DRM_MODE_OBJECT_CONNECTOR);
++            if (op) {
++                for (uint32_t i = 0; i < op->count_props; i++) {
++                    drmModePropertyRes *pr = drmModeGetProperty(drm_fd,
++                                                               op->props[i]);
++                    if (pr && !strcmp(pr->name, "sde_drm_roi_v1"))
++                        nroi = pr->prop_id;
++                    if (pr)
++                        drmModeFreeProperty(pr);
++                }
++                drmModeFreeObjectProperties(op);
++            }
++            epdc_st.conn_roi_prop = nroi;
++        }
++        if (croi && nroi) {
++            drmModeAtomicAddProperty(req, epdc_st.crtc_id, croi, 0);
++            drmModeAtomicAddProperty(req, epdc_st.conn_id, nroi, 0);
++        }
++    }
 +
 +    // The update descriptor goes to the EPDC plane together with its count.
 +    // drm_epdc_update() runs for any commit that carries a connector object and
@@ -1377,8 +1442,8 @@
 +
 +    ret = drmModeAtomicCommit(drm_fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
 +    if (!logged || ret != 0) {
-+        printf("drm: %s EPDC update plane %u marker %u %dx%d -> %d\n", tag,
-+                epdc_primary_plane_id, parms[6], src_w, src_h, ret);
++        printf("drm: %s EPDC update plane %u marker %u %ux%u -> %d\n", tag,
++                epdc_primary_plane_id, parms[6], EBC_WIDTH, EBC_HEIGHT, ret);
 +        logged = 1;
 +    }
 +    drmModeAtomicFree(req);
@@ -1453,11 +1518,10 @@
 +    }
 +    drmModeAtomicFree(req);
 +    return ret;
-+}
-+
+ }
+ 
  static GRSurface* drm_init(minui_backend* backend __unused) {
-     drmModeRes *res = NULL;
-     uint32_t selected_mode;
+@@ -369,6 +1647,31 @@
      char *dev_name;
      int width, height;
      int ret, i;
@@ -1489,7 +1553,7 @@
  
      /* Consider DRM devices in order. */
      for (i = 0; i < DRM_MAX_MINOR; i++) {
-@@ -406,11 +1644,80 @@
+@@ -406,11 +1709,80 @@
          res = NULL;
      }
  
@@ -1564,13 +1628,13 @@
 +        usleep(3000 * 1000);
 +    }
 +
-+    printf("drm: POKEFIX-drm-select-v104\n");
++    printf("drm: POKEFIX-drm-select-v105\n");
 +    dump_connector_candidates(drm_fd, res);
 +
      main_monitor_connector = find_main_monitor(drm_fd,
              res, &selected_mode);
  
-@@ -421,6 +1728,12 @@
+@@ -421,6 +1793,12 @@
          return NULL;
      }
  
@@ -1583,7 +1647,7 @@
      main_monitor_crtc = find_crtc_for_connector(drm_fd, res,
                                                  main_monitor_connector);
  
-@@ -431,8 +1744,66 @@
+@@ -431,8 +1809,66 @@
          return NULL;
      }
  
@@ -1652,7 +1716,7 @@
  
      main_monitor_crtc->mode = main_monitor_connector->modes[selected_mode];
  
-@@ -442,8 +1813,10 @@
+@@ -442,8 +1878,10 @@
      drmModeFreeResources(res);
  
      drm_surfaces[0] = drm_create_surface(width, height);
@@ -1665,7 +1729,7 @@
          drm_destroy_surface(drm_surfaces[0]);
          drm_destroy_surface(drm_surfaces[1]);
          drmModeFreeResources(res);
-@@ -475,35 +1848,347 @@
+@@ -475,35 +1913,347 @@
  
      current_buffer = 0;
  

@@ -9,12 +9,13 @@
 | [DECRYPT-NOTES.md](DECRYPT-NOTES.md) | FBEv2 解密链：加密参数、断点、qseecom 时序问题、修法建议 |
 | [BUILD-ENV.md](BUILD-ENV.md) | 从零搭环境：系统依赖、repo 同步、构建、常见错误 |
 | [TODO.md](TODO.md) | **可勾选的剩余工作清单**，含验证记录模板 |
+| [EXTERNAL-REFS.md](EXTERNAL-REFS.md) | **外部参考工程研究**（palma2pro / c69 / inkpalm5），刷新机制与 v105 改动依据 |
 
 ---
 
 ## 当前状态速查
 
-- 代码版本标记：`POKEFIX-drm-select-v104`
+- 代码版本标记：`POKEFIX-drm-select-v105`
 - 构建：`./build-orangefox.sh` → 可出镜像、可刷入
 - 显示：DSI/CRTC/encoder/connector 拓扑已与出厂一致；**面板出图未达成**，
   卡在 `buffer_fd` 登记（详见 HANDOFF §3.3）

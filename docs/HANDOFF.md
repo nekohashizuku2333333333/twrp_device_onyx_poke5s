@@ -3,7 +3,7 @@
 > 本文档用于把当前工程状态完整交接出去：已经改了什么、为什么这样改、现在还差什么、
 > 以及怎么在另一台机器上从零把环境搭起来继续做。
 >
-> 当前代码版本标记：`POKEFIX-drm-select-v104`（见 patch 内的 `printf`，构建后
+> 当前代码版本标记：`POKEFIX-drm-select-v105`（见 patch 内的 `printf`，构建后
 > 会出现在 `/tmp/recovery.log`）。
 
 ---
@@ -258,6 +258,12 @@ recovery 里 `buffer_fd` 恒为 -1（每次 boot 有 5 次报错），stock 里 
 而 `plane 49` 虽然在实际扫描，却**不出现在 `GETPLANE_RES`**，无法作为原子提交目标。
 
 ### 3.4 剩余工作：两条可选路线
+
+> **v105 已根据外部参考工程（`docs/EXTERNAL-REFS.md`）修正了 4 处参数/逻辑**：
+> `ebc_refresh` 与 `epdc_atomic_frame` 的 waveform/update_mode/flags 改为内核
+> 验证过的真值（2 / 1 / 0x21000~0x31000），rect 改用 EPDC 面板尺寸 1024x758，
+> 并在 atomic_frame 内部自行解析 ROI。**这些改动尚未在真机验证**（设备不在
+> 手边），接上设备后先做 EXTERNAL-REFS §5.5 的只读确认再刷入。
 
 **路线 A（推荐，风险低）—— 让 vendor display composer 建会话**
 
