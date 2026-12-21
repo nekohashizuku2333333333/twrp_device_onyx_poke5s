@@ -1,4 +1,7 @@
-firmware_directories /etc/firmware/ /odm/firmware/ /vendor/firmware/ /firmware/image/
+# /vendor/waveform is where the onyx EPDC driver looks for
+# waveform/eink_waveform.wbf (its firmware loader searches /vendor/waveform
+# explicitly, plus CONFIG_ONYX_EPDC_WAVEFORM_VENDOR_DIR="onyxconfig").
+firmware_directories /etc/firmware/ /odm/firmware/ /vendor/firmware/ /vendor/waveform/ /firmware/image/
 uevent_socket_rcvbuf_size 16M
 
 subsystem graphics
@@ -59,6 +62,11 @@ subsystem sound
 
 # CDMA radio interface MUX
 /dev/ppp                  0660   radio      vpn
+
+# QSEECom / ION: qseecomd and the Keymaster 4.1 service run as system:drmrpc in
+# recovery. Without these nodes the wrapped FBEv2 key cannot be unwrapped.
+/dev/qseecom              0660   system     drmrpc
+/dev/ion                  0664   system     system
 
 # sysfs properties
 /sys/devices/platform/trusty.*      trusty_version        0440  root   log

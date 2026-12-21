@@ -1,1 +1,29 @@
 .DS_Store
+
+# Build tree and outputs
+.build/
+out/
+OrangeFox-Unofficial-Poke5S.img
+OrangeFox-Unofficial-Poke5S.img.md5
+OrangeFox-Unofficial-Poke5S.zip
+OrangeFox-Unofficial-Poke5S.zip.md5
+original/
+
+# Local tool binaries (sources live in tools/)
+tools/ebc_*
+tools/modeset_test
+tools/stockdump
+tools/drmprops2
+tools/fbget
+tools/wffill
+tools/wfatomic
+tools/setp49
+tools/p65test
+tools/pp
+tools/idx
+tools/p68
+tools/p68b
+tools/pl
+tools/min
+tools/pc
+tools/setp

@@ -1,0 +1,9 @@
+# Fallback for the import emitted by bootable/recovery/etc/init.rc.
+#
+# bootable/recovery/etc/Android.mk only installs its copy when TW_USE_TOOLBOX
+# is exactly `true`, and that variable did not reach the Soong/Make export in
+# this manifest, so the file was missing from the ramdisk and the import
+# logged "could not import file". Keeping a device copy preserves the mksh
+# ENV wiring that recovery shells rely on.
+on init
+    export ENV /etc/mkshrc

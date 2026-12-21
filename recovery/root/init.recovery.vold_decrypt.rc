@@ -1,0 +1,8 @@
+# Fallback for the import emitted by bootable/recovery/etc/init.rc.
+#
+# bootable/recovery/crypto/vold_decrypt/Android.mk only installs its
+# init.recovery.vold_decrypt.rc when TW_CRYPTO_USE_SYSTEM_VOLD is set. This
+# device uses TWRP's own libtwrpfscrypt path instead, so the module is not
+# built, but /init.rc still contains the import. An empty-but-present file
+# keeps the import resolvable without introducing a vold service that has no
+# matching binary or selinux policy in this ramdisk.

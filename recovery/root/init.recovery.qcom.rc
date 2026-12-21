@@ -1,129 +1,50 @@
-# Copyright (c) 2017-2018,2020 The Linux Foundation. All rights reserved.
+# Device-specific recovery actions for Onyx Poke5S (bengal / SM6115).
 #
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions are met:
-#     * Redistributions of source code must retain the above copyright
-#       notice, this list of conditions and the following disclaimer.
-#     * Redistributions in binary form must reproduce the above copyright
-#       notice, this list of conditions and the following disclaimer in the
-#       documentation and/or other materials provided with the distribution.
-#     * Neither the name of The Linux Foundation nor
-#       the names of its contributors may be used to endorse or promote
-#       products derived from this software without specific prior written
-#       permission.
+# This file is imported from TWRP's own /init.rc as
+#     import /init.recovery.${ro.hardware}.rc
+# so it must NOT redefine ueventd/adbd/fastbootd services, late-init, or any
+# other trigger already declared by /init.rc. Doing so makes init abort with
+# "duplicate service" errors, which looks like a dead recovery.
 #
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-# IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-# NON-INFRINGEMENT ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
-# CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
-# EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
-# PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
-# OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
-# WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
-# OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
-# ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-#
-import /init.recovery.usb.rc
-import /init.recovery.qcom_decrypt.rc
-
-on early-init
-    # Set the security context of /postinstall if present.
-    restorecon /postinstall
-
-    # Copy prebuilt ld.config.txt into linkerconfig directory
-    copy /system/etc/ld.config.txt /linkerconfig/ld.config.txt
-    chmod 444 /linkerconfig/ld.config.txt
-
-    start ueventd
-
-    setprop sys.usb.configfs 0
+# /init.recovery.qcom_decrypt.rc is appended automatically by the
+# device/qcom/twrp-common qcom_decrypt package; do not import it here.
 
 on init
-    write /sys/class/backlight/panel0-backlight/brightness 200
-    export ANDROID_ROOT /system
-    export ANDROID_DATA /data
-    export EXTERNAL_STORAGE /sdcard
+    # The stock vendor init creates this FIFO before anything else touches the
+    # display (vendor/etc/init/hw/init.onyx.rc):
+    #     mkdir /dev/onyx/ 0777
+    #     mkfifo /dev/onyx/listener
+    #     chmod 666 /dev/onyx/listener
+    # Some onyx userspace components expect it to exist.
+    mkdir /dev/onyx 0777 system system
+    mkfifo /dev/onyx/listener 0666 system system
 
-    symlink /proc/self/fd/0 /dev/stdin
-    symlink /proc/self/fd/1 /dev/stdout
-    symlink /proc/self/fd/2 /dev/stderr
+    # Backlight. The stock vendor init (vendor/etc/init/hw/init.onyx.rc) drives
+    # the frontlight LEDs directly:
+    #     chmod 0666 /sys/class/backlight/onyx_bl_br/brightness
+    #     chmod 0666 /sys/class/backlight/onyx_bl_ct/brightness
+    # while msm-drm additionally registers a per-connector node where panel0 is
+    # the vendor's disabled dummy DSI panel and panel1 is the real EPDC panel.
+    # Set every node that exists; missing ones simply fail silently.
+    write /sys/class/backlight/panel1-backlight/brightness 255
+    write /sys/class/backlight/onyx_bl_br/brightness 28
+    write /sys/class/backlight/onyx_bl_ct/brightness 24
 
-    symlink /system/bin /bin
-    symlink /system/etc /etc
-
-    mount cgroup none /acct cpuacct
-    mkdir /acct/uid
-
-    mkdir /sdcard
-    mkdir /system
-    mkdir /data
-    mkdir /cache
-    mkdir /sideload
-    mkdir /mnt/system
-    mount tmpfs tmpfs /tmp
-
-    chown root shell /tmp
-    chmod 0775 /tmp
-
-    write /proc/sys/kernel/panic_on_oops 1
-    write /proc/sys/vm/max_map_count 1000000
-
-on late-init
-    trigger early-fs
-    trigger fs
-    trigger post-fs
-    trigger post-fs-data
-
-    # Remove a file to wake up anything waiting for firmware
-    trigger firmware_mounts_complete
-
-    trigger early-boot
-    trigger boot
-
-on fs
-    wait /dev/block/platform/soc/${ro.boot.bootdevice}
-    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice
-
-on firmware_mounts_complete
-   rm /dev/.booting
-
-on boot
-    ifup lo
-    hostname localhost
-    domainname localdomain
-    setprop sys.usb.configfs 0
-    setprop sys.usb.config adb
-    class_start default
+    # Use configfs for USB in recovery.
+    setprop sys.usb.configfs 1
 
 on property:ro.boot.usbcontroller=*
     setprop sys.usb.controller ${ro.boot.usbcontroller}
     write /sys/class/udc/${ro.boot.usbcontroller}/device/../mode peripheral
 
-# Mount filesystems and start core system services.
+on fs
+    wait /dev/block/platform/soc/${ro.boot.bootdevice}
+    symlink /dev/block/platform/soc/${ro.boot.bootdevice} /dev/block/bootdevice
+    # /system is part of the recovery ramdisk and is in place by the time `fs`
+    # runs, so this hook is the reliable point to capture the display nodes.
+    exec - root root -- /system/bin/poke5s-probe.sh
 
-service ueventd /system/bin/ueventd
-    critical
-    seclabel u:r:ueventd:s0
-
-service charger /system/bin/charger
-    critical
-    seclabel u:r:charger:s0
-
-service recovery /system/bin/recovery
-    socket recovery stream 422 system system
-    seclabel u:r:recovery:s0
-
-service adbd /system/bin/adbd --root_seclabel=u:r:su:s0 --device_banner=recovery
-    disabled
-    socket adbd stream 660 system system
-    seclabel u:r:adbd:s0
-
-service fastbootd /system/bin/fastbootd
-    disabled
-    group system
-    seclabel u:r:fastbootd:s0
-
-
-
-
+# The onyx_epdc -> msm-drm pipeline needs the security and display stacks up
+# before TWRP opens /dev/dri. qseecomd also backs the wrapped FBEv2 key.
+on property:sys.boot_completed=1
+    start qseecomd

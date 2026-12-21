@@ -66,6 +66,18 @@ BOARD_MKBOOTIMG_ARGS += --dtb $(TARGET_PREBUILT_DTB)
 BOARD_INCLUDE_DTB_IN_BOOTIMG := 
 BOARD_PREBUILT_DTBOIMAGE := $(DEVICE_PATH)/prebuilt/dtbo.img
 BOARD_KERNEL_SEPARATED_DTBO := 
+# The stock recovery image embeds the DTBO inside boot.img rather than relying
+# on the dtbo partition being readable at recovery boot. Verified against the
+# 9008 dump: original recovery_a.bin has recovery_dtbo_size=192929 at
+# offset 23539712, and those bytes are byte-identical to prebuilt/dtbo.img
+# (sha256 cb2fdc60...104d52).
+#
+# Without this, the recovery bootloader never gets the overlay that enables
+# qcom,mdss_dsi_ctrl1/phy1 and the onyx EPDC panel node. In that case
+# 5e00000.qcom,mdss_mdp never probes: there is no /dev/dri/card0 and no
+# /dev/fb0, which is exactly the "cannot find/open a drm device" plus
+# "cannot open fb0" pair seen in the recovery dmesg.
+BOARD_INCLUDE_RECOVERY_DTBO := true
 endif
 
 # Partitions
@@ -85,8 +97,31 @@ BOARD_ONYX_DYNAMIC_PARTITIONS_SIZE := 9122611200 # TODO: Fix hardcoded value
 # Platform
 TARGET_BOARD_PLATFORM := bengal
 
-# Recovery
-TARGET_RECOVERY_PIXEL_FORMAT := RGBX_8888
+# Recovery pixel format.
+#
+# The vendor EPDC framebuffer is created by the kernel as
+#     301x769@AB24   (fourcc 'AB24' == DRM_FORMAT_ABGR8888)
+# verified in dmesg:
+#     create framebuffer: ... (301x769@AB24) pixel_format[875708993] stride[1204]
+#
+# minui's Soong wrapper (bootable/recovery/minuitwrp/libminuitwrp_defaults.go)
+# maps the *force* variable like this:
+#     TARGET_RECOVERY_FORCE_PIXEL_FORMAT := RGBA_8888 -> -DRECOVERY_RGBA
+#         -> graphics_drm.cpp: format = DRM_FORMAT_ABGR8888      ('AB24')  <-- want
+#     TARGET_RECOVERY_FORCE_PIXEL_FORMAT := RGBX_8888 -> -DRECOVERY_RGBX
+#         -> format = DRM_FORMAT_XBGR8888                        ('XB24')
+#
+# and the plain variable like this:
+#     TARGET_RECOVERY_PIXEL_FORMAT := ABGR_8888 -> -DRECOVERY_ABGR
+#         -> format = DRM_FORMAT_RGBA8888                        ('RA24')  <-- wrong
+#
+# The names are inverted relative to the fourcc values, which is exactly what an
+# earlier build hit: it set ABGR_8888, the driver created an 'RA24' buffer and the
+# channel order did not match the panel's 'AB24' scanout, producing a white screen
+# at full brightness while the DSI link itself worked fine.
+#
+# Use the force variable so the compiled-in format is DRM_FORMAT_ABGR8888.
+TARGET_RECOVERY_FORCE_PIXEL_FORMAT := RGBA_8888
 TARGET_USERIMAGES_USE_EXT4 := true
 TARGET_USERIMAGES_USE_F2FS := true
 
@@ -105,18 +140,34 @@ PLATFORM_VERSION := 16.1.0
 # TWRP Configuration
 TW_THEME := portrait_hdpi
 TW_EXTRA_LANGUAGES := true
-TW_SCREEN_BLANK_ON_BOOT := true
+# Do not blank on boot: the panel is e-ink, and an EPDC blank/powerdown leaves
+# the display showing nothing until a full waveform refresh is triggered.
+TW_NO_SCREEN_BLANK := true
 TW_INPUT_BLACKLIST := "hbtp_vm"
 TW_USE_TOOLBOX := true
 TW_INCLUDE_REPACKTOOLS := true
-TW_BRIGHTNESS_PATH := "/sys/class/backlight/panel0-backlight/brightness"
+# Verified on-device: msm-drm registers one backlight device per connector and
+# the real EPDC panel is the SECOND one:
+#   panel0-backlight -> dummy td4330 panel (DSI-1), value 13, Android-disabled
+#   panel1-backlight -> EPDC panel (DSI-2), value 255, the visible screen
+# Writing panel0-brightness leaves the real panel dark, which is one of the
+# reasons earlier builds came up to a black screen.
+TW_BRIGHTNESS_PATH := "/sys/class/backlight/panel1-backlight/brightness"
 TW_MAX_BRIGHTNESS := 255
-TW_DEFAULT_BRIGHTNESS := 102
+TW_DEFAULT_BRIGHTNESS := 255
 TW_INCLUDE_NTFS_3G := true
 TW_HAS_EDL_MODE := true
+TW_EXCLUDE_TWRPAPP := true
+TARGET_USES_MKE2FS := true
+
+# Display: the e-ink panel sits on DSI1 (secondary) and is driven by
+# onyx_epdc_fb -> msm-drm. libminuitwrp derives HAS_DRM from external/libdrm,
+# so no manual HAS_DRM flag is needed.
 BOARD_USES_DRM := true
-HAS_DRM :=true
-TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/recovery/root/fstab.emmc
+
+# Stock vendor fstab is a v2 fstab; fs_mgr and TWRP both parse this copy.
+# TWRP-only display/backup flags are in recovery/root/system/etc/twrp.flags.
+TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/recovery/root/system/etc/recovery.fstab
 
 # Debug
 TWRP_INCLUDE_LOGCAT := true
@@ -124,6 +175,11 @@ TARGET_USES_LOGD := true
 
 TW_DEVICE_VERSION := NSZ
 
+# FBEv2 with hardware wrapped keys (QSEECom + Keymaster 4.1)
+TW_INCLUDE_CRYPTO := true
+TW_INCLUDE_CRYPTO_FBE := true
+TW_INCLUDE_FBE_METADATA_DECRYPT := true
+BOARD_USES_METADATA_PARTITION := true
 BOARD_USES_QCOM_FBE_DECRYPTION := true
 
 

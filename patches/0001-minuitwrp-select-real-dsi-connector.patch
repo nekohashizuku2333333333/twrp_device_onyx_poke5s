@@ -1,0 +1,2029 @@
+--- a/minuitwrp/graphics_drm.cpp	2026-12-16 18:12:50.744829417 +0800
++++ b/minuitwrp/graphics_drm.cpp	2026-12-21 04:03:08.188184078 +0800
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include <drm_fourcc.h>
++#include <errno.h>
+ #include <fcntl.h>
+ #include <stdbool.h>
+ #include <stdio.h>
+@@ -23,6 +24,7 @@
+ #include <sys/cdefs.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+ #include <xf86drm.h>
+@@ -38,6 +40,11 @@
+     GRSurface base;
+     uint32_t fb_id;
+     uint32_t handle;
++    // dma-buf fd exported for this buffer. The EPDC refresh path requires it:
++    // onyx_epdc_ext_buf_sync_with_fb() refuses to sync when the mdp framebuffer
++    // has no buffer_fd ("p_mdp_fb->buffer_fd is -1"), and that check is what
++    // silently dropped every refresh we requested.
++    int dmabuf_fd;
+ };
+ 
+ static drm_surface *drm_surfaces[2];
+@@ -49,19 +56,19 @@
+ 
+ static int drm_fd = -1;
+ 
+-static void drm_disable_crtc(int drm_fd, drmModeCrtc *crtc) {
+-    if (crtc) {
+-        drmModeSetCrtc(drm_fd, crtc->crtc_id,
+-                       0, // fb_id
+-                       0, 0,  // x,y
+-                       NULL,  // connectors
+-                       0,     // connector_count
+-                       NULL); // mode
+-    }
++static int drm_disable_crtc(int drm_fd, drmModeCrtc *crtc) {
++    if (!crtc)
++        return -1;
++    return drmModeSetCrtc(drm_fd, crtc->crtc_id,
++                          0, // fb_id
++                          0, 0,  // x,y
++                          NULL,  // connectors
++                          0,     // connector_count
++                          NULL); // mode
+ }
+ 
+-static void drm_enable_crtc(int drm_fd, drmModeCrtc *crtc,
+-                            struct drm_surface *surface) {
++static int drm_enable_crtc(int drm_fd, drmModeCrtc *crtc,
++                           struct drm_surface *surface) {
+     int32_t ret;
+ 
+     ret = drmModeSetCrtc(drm_fd, crtc->crtc_id,
+@@ -73,6 +80,7 @@
+ 
+     if (ret)
+         printf("drmModeSetCrtc failed ret=%d\n", ret);
++    return ret;
+ }
+ 
+ static void drm_blank(minui_backend* backend __unused, bool blank) {
+@@ -121,6 +129,7 @@
+         case DRM_FORMAT_XBGR8888:
+         case DRM_FORMAT_ARGB8888:
+         case DRM_FORMAT_XRGB8888:
++        case DRM_FORMAT_RGBA8888:
+             return 32;
+         case DRM_FORMAT_RGB565:
+             return 16;
+@@ -152,9 +161,13 @@
+     base_format = GGL_PIXEL_FORMAT_RGBA_8888;
+     printf("setting DRM_FORMAT_ARGB8888 and GGL_PIXEL_FORMAT_RGBA_8888\n");
+ #elif defined(RECOVERY_RGBA)
++    // DRM_FORMAT_ABGR8888 ('AB24') is what this device's EPDC scans out, so the
++    // buffer must be A:B:G:R little-endian. GGL has no ABGR constant; the draw
++    // path works with GGL_PIXEL_FORMAT_RGBA_8888 here, and the DRM-side fourcc is
++    // what the panel actually consumes.
+     format = DRM_FORMAT_ABGR8888;
+     base_format = GGL_PIXEL_FORMAT_BGRA_8888;
+-    printf("setting DRM_FORMAT_ABGR8888 and GGL_PIXEL_FORMAT_BGRA_8888, GGL_PIXEL_FORMAT may not match!\n");
++    printf("setting DRM_FORMAT_ABGR8888 (AB24) and GGL_PIXEL_FORMAT_BGRA_8888\n");
+ #elif defined(RECOVERY_RGBX)
+     format = DRM_FORMAT_XBGR8888;
+     base_format = GGL_PIXEL_FORMAT_RGBA_8888;
+@@ -178,9 +191,46 @@
+         return NULL;
+     }
+     surface->handle = create_dumb.handle;
++    surface->dmabuf_fd = -1;
++    {
++        int prime_fd = -1;
++        if (drmPrimeHandleToFD(drm_fd, create_dumb.handle,
++                               DRM_CLOEXEC, &prime_fd) == 0 && prime_fd >= 0) {
++            surface->dmabuf_fd = prime_fd;
++            printf("drm: exported fb handle %u as dmabuf fd %d\n",
++                    create_dumb.handle, prime_fd);
++        } else {
++            printf("drm: PrimeHandleToFD failed for handle %u\n",
++                    create_dumb.handle);
++        }
++    }
+ 
+     uint32_t handles[4], pitches[4], offsets[4];
+ 
++    // Pitch must match what the EPDC scans out.
++    //
++    // The kernel builds its own EPDC framebuffers through
++    // msm_framebuffer_create_waveform() with a tightly packed stride of
++    // width * 4 (301 * 4 = 1204), while DRM_IOCTL_MODE_CREATE_DUMB returns an
++    // aligned pitch of 1280 for the same geometry. Registering a 1280-stride
++    // buffer against a 1204-stride scanout shifts every row, which is what showed
++    // up as a white screen at full brightness.
++    //
++    // drmModeAddFB2 takes the pitch explicitly, so register the tightly packed
++    // stride and keep the buffer mapping consistent with it.
++    {
++        uint32_t packed_pitch = (uint32_t)width * (create_dumb.bpp / 8);
++        if (packed_pitch > create_dumb.pitch) {
++            printf("drm: packed pitch %u > dumb pitch %u, keeping dumb pitch\n",
++                    packed_pitch, create_dumb.pitch);
++        } else {
++            if (packed_pitch != create_dumb.pitch)
++                printf("drm: using packed pitch %u instead of dumb pitch %u\n",
++                        packed_pitch, create_dumb.pitch);
++            create_dumb.pitch = packed_pitch;
++        }
++    }
++
+     handles[0] = surface->handle;
+     pitches[0] = create_dumb.pitch;
+     offsets[0] = 0;
+@@ -223,69 +273,398 @@
+     return surface;
+ }
+ 
++// ---- display bring-up helpers (Poke5S) --------------------------------
++
++static const char *object_type_name(uint32_t type) {
++    switch (type) {
++    case DRM_MODE_OBJECT_CONNECTOR: return "connector";
++    case DRM_MODE_OBJECT_CRTC:      return "crtc";
++    case DRM_MODE_OBJECT_PLANE:     return "plane";
++    default:                        return "object";
++    }
++}
++
++static void dump_object_properties(int fd, uint32_t id, uint32_t type) {
++    drmModeObjectProperties *props = drmModeObjectGetProperties(fd, id, type);
++    if (!props) {
++        printf("drm: %s %u: drmModeObjectGetProperties failed\n",
++                object_type_name(type), id);
++        return;
++    }
++    printf("drm: %s %u has %u properties\n", object_type_name(type), id,
++            props->count_props);
++    for (uint32_t i = 0; i < props->count_props; i++) {
++        drmModePropertyRes *pr = drmModeGetProperty(fd, props->props[i]);
++        if (!pr) {
++            printf("drm: %s %u property id=%u UNREADABLE value=%llu\n",
++                    object_type_name(type), id, props->props[i],
++                    (unsigned long long)props->prop_values[i]);
++            continue;
++        }
++        printf("drm: %s %u property %u '%s' flags=0x%x value=%llu\n",
++                object_type_name(type), id, pr->prop_id, pr->name, pr->flags,
++                (unsigned long long)props->prop_values[i]);
++        drmModeFreeProperty(pr);
++    }
++    drmModeFreeObjectProperties(props);
++}
++
++// Number of DRM planes currently attached to a CRTC. The kernel cont-splash
++// holds the EPDC primary plane on CRTC 112, which is the one signal that
++// distinguishes it from the dummy CRTC 75 on this device.
++static int crtc_attached_planes(int fd, uint32_t crtc_id) {
++    drmModePlaneRes *pres = drmModeGetPlaneResources(fd);
++    int count = 0;
++    if (!pres)
++        return 0;
++    for (uint32_t i = 0; i < pres->count_planes; i++) {
++        drmModePlane *pl = drmModeGetPlane(fd, pres->planes[i]);
++        if (!pl)
++            continue;
++        if (pl->crtc_id == crtc_id && pl->crtc_id != 0)
++            count++;
++        drmModeFreePlane(pl);
++    }
++    drmModeFreePlaneResources(pres);
++    return count;
++}
++
++// Persist the DRM file descriptor across TWRP's stage exec.
++//
++// TWRP re-enters itself via exec, which replaces the process image and resets
++// the static drm_fd to -1, but leaves the open file descriptor in the descriptor
++// table. If drm_init() simply opened again it would get a second fd for the same
++// device: the driver stays alive because of the leaked one, yet every call now
++// goes through a fresh description and the state recovery relies on is duplicated
++// rather than shared. Storing the number lets the next stage reuse it.
++#define POKEFIX_FD_CACHE "/tmp/pokefix_drm_fd"
++
++static int read_cached_fd(void) {
++    FILE *f = fopen(POKEFIX_FD_CACHE, "r");
++    int fd = -1;
++    if (!f)
++        return -1;
++    if (fscanf(f, "%d", &fd) != 1)
++        fd = -1;
++    fclose(f);
++    // Confirm it is still open in *this* process before reusing it.
++    // Reject anything that is not plausibly a DRM descriptor. fd 0/1/2 are
++    // stdin/stdout/stderr: they are always open, so a bare fcntl(F_GETFD) check
++    // would happily "validate" them and every later DRM ioctl would then be
++    // issued against stdin. That is exactly what an earlier build did, and the
++    // symptom was "baseline crtc buffer_id=0 / EPDC thread not seen" plus a
++    // recovery abort loop.
++    if (fd <= 2 || fd > 65535)
++        return -1;
++    if (fcntl(fd, F_GETFD) == -1)
++        return -1;
++    return fd;
++}
++
++// Pin the DRM handle to a fixed, high descriptor number.
++//
++// TWRP re-execs itself between stages. Any descriptor without FD_CLOEXEC would
++// survive, but the *number* is not guaranteed to be the same one a later stage
++// finds by reopening, and caching a low number is actively dangerous (see
++// read_cached_fd). dup2() onto a fixed high slot makes the handoff deterministic,
++// and clearing FD_CLOEXEC keeps it across the exec.
++#define POKEFIX_DRM_FD_PIN 100
++
++static void write_cached_fd(int fd) {
++    int pinned = fd;
++
++    if (fd != POKEFIX_DRM_FD_PIN) {
++        if (dup2(fd, POKEFIX_DRM_FD_PIN) >= 0) {
++            int flags = fcntl(POKEFIX_DRM_FD_PIN, F_GETFD);
++            if (flags >= 0)
++                fcntl(POKEFIX_DRM_FD_PIN, F_SETFD, flags & ~FD_CLOEXEC);
++            pinned = POKEFIX_DRM_FD_PIN;
++        } else {
++            printf("drm: dup2 to fd %d failed (%s), caching %d\n",
++                    POKEFIX_DRM_FD_PIN, strerror(errno), fd);
++        }
++    }
++
++    FILE *f = fopen(POKEFIX_FD_CACHE, "w");
++    if (!f)
++        return;
++    fprintf(f, "%d\n", pinned);
++    fclose(f);
++    printf("drm: drm_fd %d pinned as %d for the next stage\n", fd, pinned);
++}
++
++// Cache the CRTC chosen while cont-splash was still alive; TWRP runs more than
++// one stage and msm_lastclose clears the evidence between them.
++#define POKEFIX_CRTC_CACHE "/tmp/pokefix_crtc_id"
++
++static uint32_t read_cached_crtc_id(void) {
++    FILE *f = fopen(POKEFIX_CRTC_CACHE, "r");
++    unsigned int rid = 0;
++    if (!f)
++        return 0;
++    if (fscanf(f, "%u", &rid) != 1)
++        rid = 0;
++    fclose(f);
++    return rid;
++}
++
++static void write_cached_crtc_id(uint32_t id) {
++    FILE *f = fopen(POKEFIX_CRTC_CACHE, "w");
++    if (!f) {
++        printf("drm: could not cache crtc %u (%s)\n", id, strerror(errno));
++        return;
++    }
++    fprintf(f, "%u\n", id);
++    fclose(f);
++    printf("drm: cached crtc %u in %s\n", id, POKEFIX_CRTC_CACHE);
++}
++
++static bool crtc_id_exists(drmModeRes *resources, uint32_t id) {
++    for (int i = 0; i < resources->count_crtcs; i++)
++        if (resources->crtcs[i] == id)
++            return true;
++    return false;
++}
++
++// Poke5S exposes two connected DSI connectors and the vendor marks the WRONG one
++// as primary (sde forces SDE_CONNECTOR_PRIMARY for the EPDC resource request):
++//   connector[29:DSI-1] 1024x758 landscape, is_dummy=1  (vendor dummy panel)
++//   connector[46:DSI-2]  301x769 portrait,  is_dummy=0  (the real EPDC panel)
++// Geometry is the stable discriminator: the EPDC is portrait with a smaller
++// native buffer.
++static int connector_panel_score(drmModeConnector *connector) {
++    int best = -1;
++    for (int m = 0; m < connector->count_modes; m++) {
++        int w = connector->modes[m].hdisplay;
++        int v = connector->modes[m].vdisplay;
++        int area = w * v;
++        int score = (w < v ? 1000 : 0) +
++                    (900 - (area / 1024 > 900 ? 900 : area / 1024));
++        if (score > best) best = score;
++    }
++    return best;
++}
++
++static void dump_connector_candidates(int fd, drmModeRes *resources) {
++    for (int i = 0; i < resources->count_connectors; i++) {
++        drmModeConnector *c = drmModeGetConnector(fd, resources->connectors[i]);
++        if (!c) continue;
++        printf("drm: candidate id=%u type_id=%u connected=%d encoders=%d modes=%d",
++                c->connector_id, c->connector_type_id,
++                c->connection == DRM_MODE_CONNECTED, c->count_encoders,
++                c->count_modes);
++        for (int m = 0; m < c->count_modes && m < 4; m++)
++            printf(" [%dx%d]", c->modes[m].hdisplay, c->modes[m].vdisplay);
++        printf(" score=%d\n", connector_panel_score(c));
++        drmModeFreeConnector(c);
++    }
++}
++
++// Decide which CRTC drives the connector.
++//
++// Order:
++//   1. the CRTC chosen by an earlier stage (cached),
++//   2. the CRTC the connector is already bound to,
++//   3. the possible CRTC with the most attached planes (the cont-splash one),
++//   4. a possible CRTC whose mode matches the connector's mode,
++//   5. the first possible CRTC (upstream behaviour).
++//
++// The cache matters because TWRP runs recovery in more than one stage: the
++// plane-based evidence only exists in the first stage, before msm_lastclose
++// tears the splash down.
+ static drmModeCrtc *find_crtc_for_connector(int fd,
+                             drmModeRes *resources,
+                             drmModeConnector *connector) {
+     int i, j;
+     drmModeEncoder *encoder;
+-    int32_t crtc;
++    uint32_t want_w = 0, want_h = 0;
++    drmModeCrtc *first = NULL;
++    drmModeCrtc *mode_match = NULL;
++    drmModeCrtc *best_planes = NULL;
++    int best_plane_count = 0;
++
++    if (connector->count_modes > 0) {
++        want_w = connector->modes[0].hdisplay;
++        want_h = connector->modes[0].vdisplay;
++    }
++
++    // Only trust the cache for a connector whose encoders can actually drive the
++    // cached CRTC. Both DSI connectors advertise overlapping possible_crtcs, but
++    // the dummy (29) and EPDC (46) encoders differ, so applying the cache blindly
++    // made find_crtc_for_connector() return 112 for connector 29 as well - which
++    // then made disable_non_main_crtcs() believe the dummy was the main CRTC and
++    // skip disabling it.
++    if (want_w && want_h && want_w < want_h) {   /* portrait == the EPDC panel */
++        uint32_t cached = read_cached_crtc_id();
++        if (cached && crtc_id_exists(resources, cached)) {
++            bool usable = false;
++            for (i = 0; i < connector->count_encoders && !usable; i++) {
++                encoder = drmModeGetEncoder(fd, connector->encoders[i]);
++                if (!encoder) continue;
++                for (j = 0; j < resources->count_crtcs; j++) {
++                    if (resources->crtcs[j] == cached &&
++                            (encoder->possible_crtcs & (1 << j)))
++                        usable = true;
++                }
++                drmModeFreeEncoder(encoder);
++            }
++            if (usable) {
++                drmModeCrtc *c = drmModeGetCrtc(fd, cached);
++                if (c) {
++                    printf("drm: connector %u -> crtc %u (cached)\n",
++                            connector->connector_id, cached);
++                    return c;
++                }
++            }
++        }
++    }
+ 
+-    /*
+-     * Find the encoder. If we already have one, just use it.
+-     */
+-    if (connector->encoder_id)
++    if (connector->encoder_id) {
+         encoder = drmModeGetEncoder(fd, connector->encoder_id);
+-    else
+-        encoder = NULL;
+-
+-    if (encoder && encoder->crtc_id) {
+-        crtc = encoder->crtc_id;
+-        drmModeFreeEncoder(encoder);
+-        return drmModeGetCrtc(fd, crtc);
++        if (encoder) {
++            if (encoder->crtc_id) {
++                drmModeCrtc *c = drmModeGetCrtc(fd, encoder->crtc_id);
++                drmModeFreeEncoder(encoder);
++                if (c) {
++                    printf("drm: connector %u bound to crtc %u\n",
++                            connector->connector_id, c->crtc_id);
++                    return c;
++                }
++            } else {
++                drmModeFreeEncoder(encoder);
++            }
++        }
+     }
+ 
+-    /*
+-     * Didn't find anything, try to find a crtc and encoder combo.
+-     */
+-    crtc = -1;
+     for (i = 0; i < connector->count_encoders; i++) {
+         encoder = drmModeGetEncoder(fd, connector->encoders[i]);
++        if (!encoder) continue;
+ 
+-        if (encoder) {
++        for (j = 0; j < resources->count_crtcs; j++) {
++            drmModeCrtc *c;
++            int planes;
++
++            if (!(encoder->possible_crtcs & (1 << j)))
++                continue;
++            c = drmModeGetCrtc(fd, resources->crtcs[j]);
++            if (!c) continue;
++
++            planes = crtc_attached_planes(fd, c->crtc_id);
++            printf("drm: connector %u possible crtc %u (mode_valid=%d, planes=%d)\n",
++                    connector->connector_id, c->crtc_id, c->mode_valid, planes);
++
++            if (!first)
++                first = c;
++            else
++                drmModeFreeCrtc(c);
++
++            if (planes > best_plane_count && planes > 0) {
++                if (best_planes && best_planes != first)
++                    drmModeFreeCrtc(best_planes);
++                best_planes = drmModeGetCrtc(fd, resources->crtcs[j]);
++                best_plane_count = planes;
++            }
++            if (!mode_match && c->mode_valid && want_w && want_h &&
++                    c->mode.hdisplay == want_w && c->mode.vdisplay == want_h)
++                mode_match = drmModeGetCrtc(fd, resources->crtcs[j]);
++        }
++        drmModeFreeEncoder(encoder);
++    }
++
++    if (best_planes) {
++        printf("drm: connector %u -> crtc %u (splash planes=%d)\n",
++                connector->connector_id, best_planes->crtc_id, best_plane_count);
++        write_cached_crtc_id(best_planes->crtc_id);
++        if (mode_match) drmModeFreeCrtc(mode_match);
++        if (first && first != best_planes) drmModeFreeCrtc(first);
++        return best_planes;
++    }
++    if (mode_match) {
++        printf("drm: connector %u -> crtc %u (mode matches %ux%u)\n",
++                connector->connector_id, mode_match->crtc_id, want_w, want_h);
++        write_cached_crtc_id(mode_match->crtc_id);
++        if (first && first != mode_match) drmModeFreeCrtc(first);
++        return mode_match;
++    }
++    // Last resort for the EPDC connector.
++    //
++    // Once cont-splash is gone, neither mode_valid nor the plane attachment can
++    // identify the right CRTC, and both DSI connectors advertise identical
++    // possible_crtcs, so plain "first possible" lands on the dummy's CRTC 75.
++    // Driving the 301x769 EPDC mode through CRTC 75 produces a blank panel and a
++    // recovery abort loop.
++    //
++    // The kernel's own cont-splash log states the authoritative pairing:
++    //     sde_kms_cont_splash_config: for dsi-display:1 obj id crtc id = 112 enc id = 45
++    // so for the portrait (EPDC) connector prefer the highest-numbered possible
++    // CRTC among its encoders' masks. On this device that is 112.
++    if (want_w && want_h && want_w < want_h && first) {
++        drmModeCrtc *best = first;
++        for (i = 0; i < connector->count_encoders; i++) {
++            encoder = drmModeGetEncoder(fd, connector->encoders[i]);
++            if (!encoder)
++                continue;
+             for (j = 0; j < resources->count_crtcs; j++) {
+                 if (!(encoder->possible_crtcs & (1 << j)))
+                     continue;
+-                crtc = resources->crtcs[j];
+-                break;
+-            }
+-            if (crtc >= 0) {
+-                drmModeFreeEncoder(encoder);
+-                return drmModeGetCrtc(fd, crtc);
++                if (resources->crtcs[j] > best->crtc_id) {
++                    drmModeCrtc *c = drmModeGetCrtc(fd, resources->crtcs[j]);
++                    if (c) {
++                        if (best != first)
++                            drmModeFreeCrtc(best);
++                        best = c;
++                    }
++                }
+             }
++            drmModeFreeEncoder(encoder);
++        }
++        if (best != first) {
++            printf("drm: connector %u -> crtc %u (EPDC highest possible)\n",
++                    connector->connector_id, best->crtc_id);
++            drmModeFreeCrtc(first);
++            write_cached_crtc_id(best->crtc_id);
++            return best;
+         }
+     }
+ 
+-    return NULL;
++    if (first)
++        printf("drm: connector %u -> crtc %u (fallback)\n",
++                connector->connector_id, first->crtc_id);
++    return first;
+ }
+ 
++// Pick the real EPDC connector by geometry (see connector_panel_score).
+ static drmModeConnector *find_used_connector_by_type(int fd,
+                                  drmModeRes *resources,
+                                  unsigned type) {
+     int i;
++    drmModeConnector *best = NULL;
++    int best_score = -1;
++
+     for (i = 0; i < resources->count_connectors; i++) {
+         drmModeConnector *connector;
++        int score;
+ 
+         connector = drmModeGetConnector(fd, resources->connectors[i]);
+-        if (connector) {
+-            if ((connector->connector_type == type) &&
+-                    (connector->connection == DRM_MODE_CONNECTED) &&
+-                    (connector->count_modes > 0))
+-                return connector;
++        if (!connector) continue;
+ 
++        if ((connector->connector_type != type) ||
++                (connector->connection != DRM_MODE_CONNECTED) ||
++                (connector->count_modes <= 0)) {
++            drmModeFreeConnector(connector);
++            continue;
++        }
++
++        score = connector_panel_score(connector);
++        if (score > best_score) {
++            if (best) drmModeFreeConnector(best);
++            best = connector;
++            best_score = score;
++        } else {
+             drmModeFreeConnector(connector);
+         }
+     }
+-    return NULL;
++    return best;
+ }
+ 
+ static drmModeConnector *find_first_connected_connector(int fd,
+@@ -310,7 +689,6 @@
+         uint32_t *mode_index) {
+     unsigned i = 0;
+     int modes;
+-    /* Look for LVDS/eDP/DSI connectors. Those are the main screens. */
+     unsigned kConnectorPriority[] = {
+         DRM_MODE_CONNECTOR_LVDS,
+         DRM_MODE_CONNECTOR_eDP,
+@@ -319,18 +697,14 @@
+ 
+     drmModeConnector *main_monitor_connector = NULL;
+     do {
+-        main_monitor_connector = find_used_connector_by_type(fd,
+-                                         resources,
++        main_monitor_connector = find_used_connector_by_type(fd, resources,
+                                          kConnectorPriority[i]);
+         i++;
+     } while (!main_monitor_connector && i < ARRAY_SIZE(kConnectorPriority));
+ 
+-    /* If we didn't find a connector, grab the first one that is connected. */
+     if (!main_monitor_connector)
+-        main_monitor_connector =
+-                find_first_connected_connector(fd, resources);
++        main_monitor_connector = find_first_connected_connector(fd, resources);
+ 
+-    /* If we still didn't find a connector, give up and return. */
+     if (!main_monitor_connector)
+         return NULL;
+ 
+@@ -346,7 +720,8 @@
+     return main_monitor_connector;
+ }
+ 
+-static void disable_non_main_crtcs(int fd,
++static void __attribute__((unused))
++disable_non_main_crtcs(int fd,
+                     drmModeRes *resources,
+                     drmModeCrtc* main_crtc) {
+     int i;
+@@ -357,18 +732,881 @@
+ 
+         connector = drmModeGetConnector(fd, resources->connectors[i]);
+         crtc = find_crtc_for_connector(fd, resources, connector);
+-        if (crtc->crtc_id != main_crtc->crtc_id)
++        if (crtc && crtc->crtc_id != main_crtc->crtc_id)
+             drm_disable_crtc(fd, crtc);
+-        drmModeFreeCrtc(crtc);
++        if (connector)
++            drmModeFreeConnector(connector);
++        if (crtc)
++            drmModeFreeCrtc(crtc);
+     }
+ }
+ 
++
++// ---- EPDC waveform update trigger (vendor mechanism) --------------------
++//
++// A successful SetCrtc/page flip only swaps what the display controller scans;
++// it does not ask the EPDC waveform engine to refresh the panel. On this device
++// the vendor drives refreshes through two private plane properties:
++//
++//   EPDC_UPDATE_PARMS_ADDR  (prop 33) - address of an epdc_update_parms blob
++//   EPDC_UPDATE_CNT         (prop 34) - number of update entries in that blob
++//
++//   vendor/lib64/libsdedrm.so:
++//     sde_drm::DRMPlane::SetEpdcUpdParmsAddr(req, addr)
++//     sde_drm::DRMPlane::SetEpdcUpdCnt(req, cnt)
++//
++// and the kernel consumes them in _sde_plane_set_epdc_upd (0xcc1f30), which
++// copies exactly 144 bytes from the user address and decodes the region rects
++// (each field is an x<<16 fixed point value). __sde_plane_atomic_update_epdc
++// then logs "commit[%d] upd_data_cnt[%d][0] [%d %d %d %d] waveform_mode[%d]
++// update_mode[%d] update_marker[%d] flag[%d] temp[%d]".
++//
++// So a plain KMS commit leaves the panel untouched; the update must be an
++// atomic commit carrying these two properties.
++#define EPDC_UPD_PARMS_SIZE 320
++
++struct epdc_props {
++    uint32_t plane_id;
++    uint32_t parms_prop;
++    uint32_t cnt_prop;
++    uint32_t fb_prop;       // "FB_ID"
++    uint32_t crtc_prop;     // "CRTC_ID"
++};
++
++static struct epdc_props epdc_planes[4];
++static int epdc_plane_count = 0;
++// The kernel registers the EPDC scanout plane as plane-0 (object id 49) on
++// crtc 112 / connector 46, but deliberately leaves it out of the plane list that
++// DRM_IOCTL_MODE_GETPLANE_RES returns, so a normal enumeration never sees it and
++// SetCrtc pins our buffer to a secondary plane instead. The object itself is
++// still reachable, so probe it explicitly.
++#define EPDC_PRIMARY_PLANE_ID 49
++static uint32_t epdc_primary_plane_id = 0;
++static int epdc_atomic_ready = 0;
++static uint32_t epdc_crtc_active_prop = 0;
++static uint32_t epdc_crtc_mode_prop = 0;
++static uint64_t epdc_crtc_mode_blob = 0;
++static uint64_t epdc_marker = 0;
++
++// ---- v84: atomic modeset for the EPDC panel ---------------------------
++//
++// The legacy drmModeSetCrtc() path can never work on this kernel: sde_crtc_
++// atomic_check runs _sde_crtc_check_rois(), which requires the CRTC ROI and the
++// connector ROI to be set together:
++//
++//   w8 = crtc_roi_present; w9 = connector_roi_present;
++//   if ((w8 ^ w9) != 0) {
++//       "connector/crtc rois not updated together"     (c95b84)
++//       return -22;                                    ("failed roi check")
++//   }
++//
++// drmModeSetCrtc() cannot carry either ROI, so on a live EPDC CRTC it fails with
++// -22 on every attempt (v83 logged 25 consecutive -22). The vendor composer does
++// not use it either: it issues one atomic commit carrying the CRTC state, the
++// connector state and the plane state together. That single commit both brings
++// up the DSI timing and lets the kernel run drm_epdc_update() (it fires for any
++// atomic commit that contains a connector object, see drm_mode_atomic_ioctl), so
++// sde_plane_prepare_fb takes its EPDC branch and msm_framebuffer_prepare_epdc()
++// registers our framebuffer with the waveform engine - which is what finally
++// gives onyx_epdc_ext_buf_sync_with_fb() a valid buffer_fd.
++struct epdc_atomic_state {
++    uint32_t crtc_id;
++    uint32_t conn_id;
++    uint32_t plane_id;
++    uint32_t crtc_active_prop;
++    uint32_t crtc_mode_prop;
++    uint32_t crtc_roi_prop;
++    uint32_t conn_crtc_prop;
++    uint32_t conn_roi_prop;
++    uint32_t plane_crtc_prop;
++    uint32_t plane_fb_prop;
++    uint32_t plane_parms_prop;
++    uint32_t plane_cnt_prop;
++    uint32_t mode_blob;
++    int ready;
++    uint32_t waveform_fb;
++    uint32_t waveform_w, waveform_h, waveform_pitch;
++    int waveform_active;
++};
++
++static struct epdc_atomic_state epdc_st;
++
++// ROI semantic (libsdedrm DRMCrtc::SetROI / DRMConnector::SetROI): a ROI value
++// of 0 is the vendor's "NULL" ROIs pointer = full frame update. The two sides
++// must match: both ROIs are set to 0, or neither is set at all. Setting only
++// the connector ROI is what made every v82/v83 commit fail with
++// "connector/crtc rois not updated together" (-22).
++
++
++// ---- v87: adopt the vendor waveform framebuffer ------------------------
++//
++// Root cause of the long-standing blank panel:
++//
++// Every msm_drm_open() makes the onyx driver allocate its own "waveform"
++// framebuffer (msm_framebuffer_create_waveform) and bind it to the EPDC scanout
++// plane. That framebuffer is the ONLY object the waveform engine and
++// onyx_epdc_ext_buf_sync_with_fb() can use, because msm_framebuffer_prepare_epdc()
++// records its fb id into the global mdp_fb buffer_fd (dword_219FD70). A dumb
++// buffer created by ourselves never goes through that path, so buffer_fd stays
++// -1 and every refresh is dropped with
++//
++//   onyx_epdc_ext_buf_sync_with_fb(): error! p_mdp_fb->buffer_fd is -1!!!
++//
++// msm_framebuffer_create_waveform() logs the framebuffer id it allocated, and
++// the object is a normal GEM object of this very drm file, so GETFB + MAP_DUMB
++// can map it (verified: fb 124/125/129 -> 301x769 pitch 1204). Therefore, instead
++// of replacing the plane framebuffer, adopt the kernel's: map it, draw into it,
++// keep the plane binding untouched, and let /dev/ebc refresh it.
++static int epdc_adopt_waveform_fb(void) {
++    drmModePlane *pl = drmModeGetPlane(drm_fd, epdc_primary_plane_id);
++    struct drm_mode_map_dumb map_dumb;
++    struct drm_mode_fb_cmd fbcmd;
++    void *map;
++    int pitch;
++    if (!pl) {
++        printf("drm: v87 cannot query plane %u\n", epdc_primary_plane_id);
++        return -1;
++    }
++    if (!pl->fb_id) {
++        printf("drm: v87 plane %u has no framebuffer yet\n",
++                epdc_primary_plane_id);
++        drmModeFreePlane(pl);
++        return -1;
++    }
++    memset(&fbcmd, 0, sizeof(fbcmd));
++    fbcmd.fb_id = pl->fb_id;
++    if (drmIoctl(drm_fd, DRM_IOCTL_MODE_GETFB, &fbcmd) != 0) {
++        printf("drm: v87 GETFB %u failed (%s)\n", pl->fb_id, strerror(errno));
++        drmModeFreePlane(pl);
++        return -1;
++    }
++    memset(&map_dumb, 0, sizeof(map_dumb));
++    map_dumb.handle = fbcmd.handle;
++    if (drmIoctl(drm_fd, DRM_IOCTL_MODE_MAP_DUMB, &map_dumb) != 0) {
++        printf("drm: v87 MAP_DUMB failed (%s)\n", strerror(errno));
++        drmModeFreePlane(pl);
++        return -1;
++    }
++    pitch = (int)fbcmd.pitch;
++    map = mmap(NULL, (size_t)pitch * fbcmd.height, PROT_READ | PROT_WRITE,
++               MAP_SHARED, drm_fd, map_dumb.offset);
++    if (map == MAP_FAILED) {
++        printf("drm: v87 mmap waveform fb failed (%s)\n", strerror(errno));
++        drmModeFreePlane(pl);
++        return -1;
++    }
++    printf("drm: v87 adopted waveform fb %u (%ux%u pitch %d) at %p\n",
++            pl->fb_id, fbcmd.width, fbcmd.height, pitch, map);
++
++    // Point the drawing surface at the kernel buffer.
++    drm_surfaces[0]->fb_id = pl->fb_id;
++    drm_surfaces[0]->base.width = fbcmd.width;
++    drm_surfaces[0]->base.height = fbcmd.height;
++    drm_surfaces[0]->base.row_bytes = pitch;
++    drm_surfaces[0]->base.pixel_bytes = 4;
++    drm_surfaces[0]->base.data = (unsigned char *)map;
++    epdc_st.waveform_fb = pl->fb_id;
++    epdc_st.waveform_w = fbcmd.width;
++    epdc_st.waveform_h = fbcmd.height;
++    epdc_st.waveform_pitch = pitch;
++    drmModeFreePlane(pl);
++    return 0;
++}
++
++
++// ---- v93: register buffer_fd through plane 65 --------------------------
++//
++// Hard kernel facts established by disassembly:
++//   * mdp_fb_info_update() (0xd362e8) is the ONLY writer of mdp_fb.buffer_fd.
++//   * Its ONLY caller is msm_framebuffer_prepare_epdc().
++//   * The ONLY caller of that is __sde_plane_prepare_fb() at 0xcc4efc - the
++//     prepare_fb hook, which the kernel runs only for a plane whose FB_ID is
++//     part of the atomic request (plane_state+1338 "fb_change", set by
++//     sde_plane_atomic_set_property when FB_ID is programmed).
++//   * Plane 49 exposes no FB_ID property, so it can never run that hook.
++//   * Plane 65 exposes FB_ID/CRTC_ID *and* EPDC_UPDATE_PARMS_ADDR/CNT.
++//
++// So the framebuffer must be installed on plane 65 by one atomic commit that
++// also carries the EPDC update descriptor, with plane 65 attached to CRTC 112
++// (the only CRTC that actually runs a mode).
++struct epdc_plane_props {
++    uint32_t fb;
++    uint32_t crtc;
++    uint32_t parms;
++    uint32_t cnt;
++};
++
++static int epdc_collect_props(uint32_t id, uint32_t type,
++                              const char *want[], uint32_t out[], int n);
++
++// Bind `surface` to the enumerable EPDC plane that reports EPDC update props.
++static int epdc_adopt_plane65(struct drm_surface *surface) {
++    drmModePlaneRes *pres = drmModeGetPlaneResources(drm_fd);
++    uint32_t cand[8];
++    int ncand = 0, i, ret = -1;
++
++    if (!pres)
++        return -1;
++    // v102: try EVERY enumerable plane that exposes the EPDC update property.
++    // Which of them has a populated rotation/csc resource block (plane+1952) is
++    // a per-plane kernel fact, so probe them all instead of guessing.
++    for (uint32_t k = 0; k < pres->count_planes && ncand < 8; k++) {
++        drmModeObjectProperties *op = drmModeObjectGetProperties(
++                drm_fd, pres->planes[k], DRM_MODE_OBJECT_PLANE);
++        int has = 0;
++        if (!op)
++            continue;
++        for (uint32_t j = 0; j < op->count_props; j++) {
++            drmModePropertyRes *pr = drmModeGetProperty(drm_fd, op->props[j]);
++            if (pr && !strcmp(pr->name, "EPDC_UPDATE_PARMS_ADDR"))
++                has = 1;
++            if (pr)
++                drmModeFreeProperty(pr);
++        }
++        drmModeFreeObjectProperties(op);
++        if (has)
++            cand[ncand++] = pres->planes[k];
++    }
++    drmModeFreePlaneResources(pres);
++    printf("drm: v102 %d EPDC-capable planes:", ncand);
++    for (i = 0; i < ncand; i++)
++        printf(" %u", cand[i]);
++    printf("\n");
++
++    for (i = 0; i < ncand; i++) {
++        static const char *want[] = { "CRTC_ID", "FB_ID" };
++        uint32_t props[2] = { 0, 0 };
++        drmModeAtomicReq *req;
++
++        if (epdc_collect_props(cand[i], DRM_MODE_OBJECT_PLANE, want, props,
++                               2) != 0 || !props[0] || !props[1]) {
++            printf("drm: v102 plane %u has no atomic FB_ID/CRTC_ID\n", cand[i]);
++            continue;
++        }
++        // v103: prime the plane's rotation/csc resource block. sde_plane_
++        // atomic_set_property fills plane+1952 from the SSPP resources when the
++        // rotation property is programmed (0xcc2c50). Until that happens,
++        // sde_plane_rot_atomic_check rejects every FB commit with -E2BIG.
++        {
++            uint32_t rot_prop = 0;
++            drmModeObjectProperties *op = drmModeObjectGetProperties(
++                    drm_fd, cand[i], DRM_MODE_OBJECT_PLANE);
++            if (op) {
++                for (uint32_t j = 0; j < op->count_props; j++) {
++                    drmModePropertyRes *pr =
++                            drmModeGetProperty(drm_fd, op->props[j]);
++                    if (pr && !strcmp(pr->name, "rotation"))
++                        rot_prop = pr->prop_id;
++                    if (pr)
++                        drmModeFreeProperty(pr);
++                }
++                drmModeFreeObjectProperties(op);
++            }
++            if (rot_prop) {
++                drmModeAtomicReq *prime = drmModeAtomicAlloc();
++                if (prime) {
++                    drmModeAtomicAddProperty(prime, cand[i], rot_prop, 1);
++                    int pr_ret = drmModeAtomicCommit(
++                            drm_fd, prime, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
++                    drmModeAtomicFree(prime);
++                    printf("drm: v103 plane %u rotation prime -> %d\n", cand[i],
++                            pr_ret);
++                }
++            }
++        }
++        req = drmModeAtomicAlloc();
++        if (!req)
++            continue;
++        // v104: give the CRTC and connector a matching full-frame ROI in the
++        // same request. sde_crtc_atomic_check requires the two ROI sides to be
++        // programmed together (_sde_crtc_check_rois), and without a CRTC ROI the
++        // commit is rejected before the plane is ever prepared.
++        {
++            uint32_t croi = 0, nroi = 0;
++            drmModeObjectProperties *op;
++
++            op = drmModeObjectGetProperties(drm_fd,
++                                            main_monitor_crtc->crtc_id,
++                                            DRM_MODE_OBJECT_CRTC);
++            if (op) {
++                for (uint32_t j = 0; j < op->count_props; j++) {
++                    drmModePropertyRes *pr =
++                            drmModeGetProperty(drm_fd, op->props[j]);
++                    if (pr && !strcmp(pr->name, "sde_drm_roi_v1"))
++                        croi = pr->prop_id;
++                    if (pr)
++                        drmModeFreeProperty(pr);
++                }
++                drmModeFreeObjectProperties(op);
++            }
++            op = drmModeObjectGetProperties(drm_fd,
++                                            main_monitor_connector->connector_id,
++                                            DRM_MODE_OBJECT_CONNECTOR);
++            if (op) {
++                for (uint32_t j = 0; j < op->count_props; j++) {
++                    drmModePropertyRes *pr =
++                            drmModeGetProperty(drm_fd, op->props[j]);
++                    if (pr && !strcmp(pr->name, "sde_drm_roi_v1"))
++                        nroi = pr->prop_id;
++                    if (pr)
++                        drmModeFreeProperty(pr);
++                }
++                drmModeFreeObjectProperties(op);
++            }
++            if (croi)
++                drmModeAtomicAddProperty(req, main_monitor_crtc->crtc_id,
++                                         croi, 0);
++            if (nroi)
++                drmModeAtomicAddProperty(req,
++                                         main_monitor_connector->connector_id,
++                                         nroi, 0);
++        }
++        drmModeAtomicAddProperty(req, cand[i], props[0],
++                                 main_monitor_crtc->crtc_id);
++        drmModeAtomicAddProperty(req, cand[i], props[1], surface->fb_id);
++        ret = drmModeAtomicCommit(drm_fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET,
++                                  NULL);
++        drmModeAtomicFree(req);
++        printf("drm: v102 ATOMIC(plane %u, fb %u) -> %d\n", cand[i],
++                surface->fb_id, ret);
++        if (ret == 0)
++            return 0;
++    }
++    return ret;
++}
++
++static int epdc_collect_props(uint32_t id, uint32_t type,
++                              const char *want[], uint32_t out[], int n) {
++    drmModeObjectProperties *op = drmModeObjectGetProperties(drm_fd, id, type);
++    int i, got = 0;
++    if (!op)
++        return -1;
++    for (i = 0; i < n; i++)
++        out[i] = 0;
++    for (uint32_t p = 0; p < op->count_props; p++) {
++        drmModePropertyRes *pr = drmModeGetProperty(drm_fd, op->props[p]);
++        if (!pr)
++            continue;
++        for (i = 0; i < n; i++)
++            if (!strcmp(pr->name, want[i]))
++                out[i] = pr->prop_id;
++        drmModeFreeProperty(pr);
++    }
++    drmModeFreeObjectProperties(op);
++    for (i = 0; i < n; i++)
++        if (out[i])
++            got++;
++    return (got == n) ? 0 : -1;
++}
++
++// Build the full atomic modeset request for the EPDC panel.
++static drmModeAtomicReq *epdc_build_modeset(struct drm_surface *surface) {
++    static const char *crtc_want[] = { "ACTIVE", "MODE_ID", "sde_drm_roi_v1" };
++    static const char *conn_want[] = { "CRTC_ID", "sde_drm_roi_v1" };
++    static const char *plane_want[] = { "CRTC_ID", "FB_ID" };
++    uint32_t crtc_props[3], conn_props[2], plane_props[2];
++    drmModeAtomicReq *req;
++
++    epdc_st.crtc_id = main_monitor_crtc->crtc_id;
++    epdc_st.conn_id = main_monitor_connector->connector_id;
++    epdc_st.plane_id = epdc_primary_plane_id;
++
++    if (epdc_collect_props(epdc_st.crtc_id, DRM_MODE_OBJECT_CRTC, crtc_want,
++                           crtc_props, 3) != 0) {
++        printf("drm: v84 CRTC properties incomplete\n");
++        return NULL;
++    }
++    if (epdc_collect_props(epdc_st.conn_id, DRM_MODE_OBJECT_CONNECTOR, conn_want,
++                           conn_props, 2) != 0) {
++        printf("drm: v84 connector properties incomplete\n");
++        return NULL;
++    }
++    if (epdc_collect_props(epdc_st.plane_id, DRM_MODE_OBJECT_PLANE, plane_want,
++                           plane_props, 2) != 0) {
++        printf("drm: v84 plane %u lacks CRTC_ID/FB_ID\n", epdc_st.plane_id);
++        return NULL;
++    }
++
++    epdc_st.crtc_active_prop = crtc_props[0];
++    epdc_st.crtc_mode_prop = crtc_props[1];
++    epdc_st.crtc_roi_prop = crtc_props[2];
++    epdc_st.conn_crtc_prop = conn_props[0];
++    epdc_st.conn_roi_prop = conn_props[1];
++    epdc_st.plane_crtc_prop = plane_props[0];
++    epdc_st.plane_fb_prop = plane_props[1];
++
++    if (drmModeCreatePropertyBlob(drm_fd, &main_monitor_crtc->mode,
++                                  sizeof(main_monitor_crtc->mode),
++                                  (uint32_t *)&epdc_st.mode_blob) != 0) {
++        printf("drm: v84 mode blob creation failed\n");
++        return NULL;
++    }
++    printf("drm: v84 mode blob %u (%ux%u clk %u), props crtc=%u/%u roi=%u "
++           "conn=%u/%u plane=%u/%u\n",
++           epdc_st.mode_blob, main_monitor_crtc->mode.hdisplay,
++           main_monitor_crtc->mode.vdisplay, main_monitor_crtc->mode.clock,
++           epdc_st.crtc_active_prop, epdc_st.crtc_mode_prop,
++           epdc_st.crtc_roi_prop, epdc_st.conn_crtc_prop,
++           epdc_st.conn_roi_prop, epdc_st.plane_crtc_prop,
++           epdc_st.plane_fb_prop);
++
++    req = drmModeAtomicAlloc();
++    if (!req)
++        return NULL;
++
++    // CRTC state: enable, bind the mode blob, and set its ROI.
++    drmModeAtomicAddProperty(req, epdc_st.crtc_id, epdc_st.crtc_active_prop, 1);
++    drmModeAtomicAddProperty(req, epdc_st.crtc_id, epdc_st.crtc_mode_prop,
++                             epdc_st.mode_blob);
++    // ROI value 0 == NULL == "full frame update" (vendor DRMCrtc::SetROI(NULL));
++    // it must be present on BOTH sides or on NEITHER side.
++    drmModeAtomicAddProperty(req, epdc_st.crtc_id, epdc_st.crtc_roi_prop, 0);
++
++    // Connector state: bind to the CRTC and set the matching ROI.
++    drmModeAtomicAddProperty(req, epdc_st.conn_id, epdc_st.conn_crtc_prop,
++                             epdc_st.crtc_id);
++    drmModeAtomicAddProperty(req, epdc_st.conn_id, epdc_st.conn_roi_prop, 0);
++
++    // Plane state: our framebuffer on the EPDC scanout plane.
++    drmModeAtomicAddProperty(req, epdc_st.plane_id, epdc_st.plane_crtc_prop,
++                             epdc_st.crtc_id);
++    drmModeAtomicAddProperty(req, epdc_st.plane_id, epdc_st.plane_fb_prop,
++                             surface->fb_id);
++
++    return req;
++}
++
++// Atomic commits (and therefore the EPDC update properties) are refused with
++// EINVAL unless the client opted in with DRM_CLIENT_CAP_ATOMIC. Universal planes
++// is what makes the plane ids visible in the first place.
++static int epdc_enable_atomic(int fd) {
++    int ret;
++
++    if (epdc_atomic_ready)
++        return 0;
++    ret = drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
++    if (ret != 0)
++        printf("drm: DRM_CLIENT_CAP_UNIVERSAL_PLANES failed (%d)\n", ret);
++    ret = drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1);
++    if (ret != 0) {
++        printf("drm: DRM_CLIENT_CAP_ATOMIC failed (%d)\n", ret);
++        return ret;
++    }
++    epdc_atomic_ready = 1;
++    return 0;
++}
++
++// Find a plane below our CRTC that exposes the EPDC update properties.
++// The kernel publishes the EPDC resource as plane 49 on crtc 112 / connector
++// 46 (DSI-2):
++//
++//   _sde_kms_drm_obj_init(): drm epdc resource --
++//     obj id plane[49][plane-0] crtc[112][crtc-1] connect[46][DSI-2] encoder[45]
++//
++// so prefer the lowest-numbered plane below our CRTC: that is plane-0, the one
++// the vendor EPDC thread itself scans out. Using a higher plane index leaves the
++// primary plane untouched and the panel keeps showing the vendor's blank frame.
++static int find_epdc_planes(int fd, uint32_t crtc_id, struct epdc_props *out,
++                            int max_out) {
++    drmModePlaneRes *pres = drmModeGetPlaneResources(fd);
++    int found = 0;
++    if (!pres)
++        return 0;
++    for (uint32_t i = 0; i < pres->count_planes && found < max_out; i++) {
++        drmModePlane *pl = drmModeGetPlane(fd, pres->planes[i]);
++        drmModeObjectProperties *props;
++        uint32_t parms = 0, cnt = 0, fb_prop = 0, crtc_prop = 0;
++        if (!pl)
++            continue;
++        if (pl->crtc_id != crtc_id && pl->crtc_id != 0) {
++            drmModeFreePlane(pl);
++            continue;
++        }
++        props = drmModeObjectGetProperties(fd, pl->plane_id,
++                                           DRM_MODE_OBJECT_PLANE);
++        if (props) {
++            for (uint32_t p = 0; p < props->count_props; p++) {
++                drmModePropertyRes *pr = drmModeGetProperty(fd, props->props[p]);
++                if (!pr)
++                    continue;
++                if (!strcmp(pr->name, "EPDC_UPDATE_PARMS_ADDR"))
++                    parms = pr->prop_id;
++                else if (!strcmp(pr->name, "EPDC_UPDATE_CNT"))
++                    cnt = pr->prop_id;
++                else if (!strcmp(pr->name, "FB_ID"))
++                    fb_prop = pr->prop_id;
++                else if (!strcmp(pr->name, "CRTC_ID"))
++                    crtc_prop = pr->prop_id;
++                drmModeFreeProperty(pr);
++            }
++            drmModeFreeObjectProperties(props);
++        }
++        if (parms && cnt) {
++            int slot = found;
++            // Keep the list ordered by plane id so [0] is plane-0 (the EPDC one).
++            while (slot > 0 && out[slot - 1].plane_id > pl->plane_id) {
++                out[slot] = out[slot - 1];
++                slot--;
++            }
++            out[slot].plane_id = pl->plane_id;
++            out[slot].fb_prop = fb_prop;
++            out[slot].crtc_prop = crtc_prop;
++            out[slot].parms_prop = parms;
++            out[slot].cnt_prop = cnt;
++            printf("drm: EPDC plane %u FB_ID prop=%u CRTC_ID prop=%u\n",
++                    pl->plane_id, fb_prop, crtc_prop);
++            found++;
++        }
++        drmModeFreePlane(pl);
++    }
++    drmModeFreePlaneResources(pres);
++    return found;
++}
++
++// ---- direct EPDC refresh through /dev/ebc ------------------------------
++//
++// KMS gets our buffer onto the display controller, but the panel only changes
++// when the EPDC waveform engine runs an update - and that engine is driven
++// through /dev/ebc (misc 10:54), not through the KMS plane properties.
++//
++// Everything below was recovered from the shipped libsurfaceflinger.so, which
++// is the only process on the retail system that holds /dev/ebc. Its EPDC
++// manager does, in order:
++//
++//   fd  = open("/dev/ebc", O_RDWR)
++//   ptr = mmap(NULL, stride*height, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)
++//   memcpy(ptr, framebuffer, ...)          <- pixels are written here
++//   0x7009 ioctl(fd, 0x7009, &idx)         <- live updater index
++//   0x700c ioctl(fd, 0x700c, &idx)         <- select that updater
++//   0x701d ioctl(fd, 0x701d, &idx)         <- run the waveform
++//   0x7010 ioctl(fd, 0x7010, NULL)         <- wait for completion
++//
++// The mmap is the essential part: without it the refresh re-displays whatever
++// the kernel already had (the plain white panel), which is exactly what we saw.
++//
++// NOTE: never call 0x7000/0x7001/0x7003 on this driver. They hand the kernel a
++// user-supplied descriptor/buffer address and crash the device into EDO/9008
++// (observed twice). Only the four commands above are safe.
++#define EBC_SUBMIT_UPDATE     0x700c   // SET_EBC_SEND_UPDATE, 40-byte descriptor
++#define EBC_WAIT_COMPLETE     0x7010   // wait for all updates
++#define EBC_SCREEN_REFRESH    0x701d   // run the waveform
++
++// 40-byte descriptor consumed by 0x700c (copy_from_user of 0x28 bytes). The
++// field order was recovered from libsurfaceflinger.so update_to_display() and
++// confirmed against the kernel log format
++//   "SET_EBC_SEND_UPDATE -- magic[%d] [x=%d y=%d w=%d h=%d]!flags = 0x%x!"
++struct epdc_update_desc {
++    int32_t x;
++    int32_t y;
++    int32_t w;
++    int32_t h;
++    int32_t waveform;
++    int32_t update_mode;
++    uint32_t marker;
++    int32_t interval;
++    int32_t flags;
++    int32_t pad;
++};
++
++static int ebc_fd = -1;
++static unsigned char *ebc_map;
++static size_t ebc_map_size;
++static int ebc_last_err = 0;
++
++// The EPDC scans a fixed 1024x758 32bpp buffer, which is the geometry stock
++// surfaceflinger maps from /dev/ebc and the rectangle it reports to
++// update_to_display(). st_size on the node is 0, so the size comes from the
++// geometry; the driver rejects any mapping that does not match it with EINVAL.
++#define EBC_WIDTH   1024
++#define EBC_HEIGHT  758
++#define EBC_BPP     4
++
++static void ebc_init(void) {
++    if (ebc_fd >= 0)
++        return;
++    ebc_fd = open("/dev/ebc", O_RDWR);
++    if (ebc_fd < 0) {
++        printf("drm: /dev/ebc unavailable (%s)\n", strerror(errno));
++        return;
++    }
++    ebc_map_size = (size_t)EBC_WIDTH * EBC_HEIGHT * EBC_BPP;
++    ebc_map = (unsigned char *)mmap(NULL, ebc_map_size,
++                                   PROT_READ | PROT_WRITE, MAP_SHARED,
++                                   ebc_fd, 0);
++    if (ebc_map == MAP_FAILED) {
++        printf("drm: mmap /dev/ebc (%zu bytes) failed (%s)\n", ebc_map_size,
++                strerror(errno));
++        ebc_map = NULL;
++        return;
++    }
++    printf("drm: /dev/ebc fd %d mapped %zu bytes (%dx%d) at %p\n", ebc_fd,
++            ebc_map_size, EBC_WIDTH, EBC_HEIGHT, ebc_map);
++}
++
++// Copy one finished frame into the EPDC buffer and run a refresh.
++//
++// Kept as a fallback/diagnostic path: on this unit writing the /dev/ebc mapping
++// and refreshing returns success but does not change the visible panel (the
++// mapped buffer is not the one being scanned out), so the KMS atomic route in
++// epdc_atomic_frame() is what actually drives the display.
++static int ebc_refresh(const void *pixels, int src_w, int src_h,
++                       int src_stride, const char *tag) {
++    static int logged = 0;
++    struct epdc_update_desc u;
++    int ret;
++
++    if (ebc_fd < 0 || !ebc_map || src_w <= 0 || src_h <= 0 || src_stride <= 0)
++        return -1;
++
++    // Copy the frame into the /dev/ebc mapping. This block is the framebuffer the
++    // waveform engine has always used; once the scanout plane is bound to a
++    // buffer the driver knows, the refresh below publishes the pixels.
++    {
++        const unsigned char *src = (const unsigned char *)pixels;
++        unsigned char *dst = ebc_map;
++        int x, y;
++
++        for (y = 0; y < EBC_HEIGHT; y++) {
++            uint32_t *drow = (uint32_t *)(dst + (size_t)y * EBC_WIDTH * EBC_BPP);
++            int sy = y * src_h / EBC_HEIGHT;
++            const uint32_t *srow =
++                    (const uint32_t *)(src + (size_t)sy * src_stride);
++            for (x = 0; x < EBC_WIDTH; x++)
++                drow[x] = srow[x * src_w / EBC_WIDTH];
++        }
++    }
++
++    // Validated stock sequence (libsurfaceflinger.so update_to_display):
++    //   0x700c  SET_EBC_SEND_UPDATE with a 40-byte descriptor (NOT a marker!)
++    //   0x701d  run the waveform for the queue entry
++    //   0x7010  wait for all updates to complete
++    // Passing a bare int to 0x700c used to make the kernel read a garbage rect.
++    memset(&u, 0, sizeof(u));
++    u.x = 0;
++    u.y = 0;
++    u.w = EBC_WIDTH;
++    u.h = EBC_HEIGHT;
++    u.waveform = 255;      // full (GC16) refresh
++    u.update_mode = 0;
++    u.marker = (uint32_t)(++epdc_marker);
++    u.interval = 0;
++    u.flags = 0;
++
++    ret = ioctl(ebc_fd, EBC_SUBMIT_UPDATE, &u);
++    if (ret < 0) {
++        if (!logged || ret != ebc_last_err)
++            printf("drm: %s 0x700c send-update failed (%s)\n", tag,
++                    strerror(errno));
++        ebc_last_err = ret;
++        return ret;
++    }
++    ioctl(ebc_fd, EBC_SCREEN_REFRESH, NULL);
++    ioctl(ebc_fd, EBC_WAIT_COMPLETE, NULL);
++
++    if (!logged) {
++        printf("drm: %s EBC refresh ok (marker %u)\n", tag, u.marker);
++        logged = 1;
++    }
++    ebc_last_err = 0;
++    return 0;
++}
++
++// Submit one frame through KMS with the EPDC update descriptor attached.
++//
++// With CRTC 75 left alone the EPDC plane (49) keeps scanning CRTC 112, and the
++// legacy SetPlane call installed our framebuffer on it. What remains is to hand
++// the plane its 144-byte update descriptor (EPDC_UPDATE_PARMS_ADDR +
++// EPDC_UPDATE_CNT). That is a plane-only commit: adding CRTC state would run
++// sde_crtc_atomic_check over the 65/49 layer mixer and fail with
++// "invalid src split cfg".
++static int epdc_atomic_frame(const void *pixels, int src_w, int src_h,
++                             int src_stride, uint32_t fb_id, const char *tag) {
++    static int logged = 0;
++    static uint32_t parms[EPDC_UPD_PARMS_SIZE / sizeof(uint32_t)];
++    drmModeAtomicReq *req;
++    int ret;
++
++    (void)pixels; (void)src_stride; (void)fb_id;
++    if (!epdc_primary_plane_id || src_w <= 0 || src_h <= 0)
++        return -1;
++    // v88: the EPDC update property ids are the only prerequisite. epdc_st.ready
++    // is only set by the (now skipped) modeset, which must not gate the refresh.
++
++    // Resolve the EPDC update properties on the scanout plane once.
++    if (!epdc_st.plane_parms_prop || !epdc_st.plane_cnt_prop) {
++        drmModeObjectProperties *op = drmModeObjectGetProperties(
++                drm_fd, epdc_primary_plane_id, DRM_MODE_OBJECT_PLANE);
++        if (op) {
++            for (uint32_t i = 0; i < op->count_props; i++) {
++                drmModePropertyRes *pr = drmModeGetProperty(drm_fd,
++                                                           op->props[i]);
++                if (!pr)
++                    continue;
++                if (!strcmp(pr->name, "EPDC_UPDATE_PARMS_ADDR"))
++                    epdc_st.plane_parms_prop = pr->prop_id;
++                else if (!strcmp(pr->name, "EPDC_UPDATE_CNT"))
++                    epdc_st.plane_cnt_prop = pr->prop_id;
++                drmModeFreeProperty(pr);
++            }
++            drmModeFreeObjectProperties(op);
++        }
++        printf("drm: plane %u EPDC props parms=%u cnt=%u\n",
++                epdc_primary_plane_id, epdc_st.plane_parms_prop,
++                epdc_st.plane_cnt_prop);
++    }
++    if (!epdc_st.plane_parms_prop || !epdc_st.plane_cnt_prop)
++        return -1;
++
++    // v88: _sde_plane_set_epdc_upd() copy_from_user()s exactly 320 bytes from the
++    // EPDC_UPDATE_PARMS_ADDR value into the plane state and reads the fields as
++    // 32-bit ints at these offsets (see the kernel log format):
++    //   +0  update_rect.x      (a2+2012)   +4  rect.y   (a2+2016)
++    //   +8  rect.w             (a2+2020)   +12 rect.h   (a2+2024)
++    //   +16 waveform_mode      (a2+2028)   +20 update_mode (a2+2032)
++    //   +24 update_marker      (a2+2036)   +28 temp/flags  (a2+2040)
++    //   +32 flag               (a2+2044)
++    // The old code used uint64_t and shifted the geometry left by 16, so the
++    // kernel saw enormous widths and rejected/dropped the update.
++    memset(parms, 0, sizeof(parms));
++    parms[0] = 0;                       // x
++    parms[1] = 0;                       // y
++    parms[2] = (uint32_t)src_w;         // w
++    parms[3] = (uint32_t)src_h;         // h
++    parms[4] = 255;                     // waveform_mode: full (GC16) refresh
++    parms[5] = 0;                       // update_mode
++    parms[6] = (uint32_t)(++epdc_marker);
++    parms[7] = 0;                       // temp
++    parms[8] = 0;                       // flags
++
++    req = drmModeAtomicAlloc();
++    if (!req)
++        return -1;
++
++    // ROI must be present on BOTH the CRTC and the connector, or on neither.
++    drmModeAtomicAddProperty(req, epdc_st.crtc_id, epdc_st.crtc_roi_prop, 0);
++    drmModeAtomicAddProperty(req, epdc_st.conn_id, epdc_st.conn_roi_prop, 0);
++
++    // The update descriptor goes to the EPDC plane together with its count.
++    // drm_epdc_update() runs for any commit that carries a connector object and
++    // sets atomic_state->drm_update, which is what makes sde_plane_prepare_fb
++    // take the EPDC branch and register buffer_fd with the waveform engine.
++    drmModeAtomicAddProperty(req, epdc_primary_plane_id,
++                             epdc_st.plane_parms_prop,
++                             (uint64_t)(uintptr_t)parms);
++    drmModeAtomicAddProperty(req, epdc_primary_plane_id,
++                             epdc_st.plane_cnt_prop, 1);
++
++    ret = drmModeAtomicCommit(drm_fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
++    if (!logged || ret != 0) {
++        printf("drm: %s EPDC update plane %u marker %u %dx%d -> %d\n", tag,
++                epdc_primary_plane_id, parms[6], src_w, src_h, ret);
++        logged = 1;
++    }
++    drmModeAtomicFree(req);
++    return ret;
++}
++
++// Kept for reference: the vendor refresh path is exercised through /dev/ebc
++// below. This KMS-property route is not used because sde_crtc_prepare_commit
++// only re-arms the per-plane EPDC flag from the reset/power-event paths, and
++// writing an arbitrary CRTC ROI makes sde_crtc_atomic_check fail.
++static int __attribute__((unused))
++epdc_request_full_update(int fd, const struct epdc_props *pp,
++                                    uint32_t crtc_id,
++                                    uint32_t crtc_active_prop,
++                                    uint32_t plane_fb_id,
++                                    uint32_t width, uint32_t height,
++                                    const char *tag) {
++    // The kernel's _sde_plane_set_epdc_upd() treats EPDC_UPDATE_PARMS_ADDR as a
++    // raw user-space pointer and copy_from_user()s 144 bytes from it (a DRM blob
++    // id is rejected: "failed to copy epdc_update_parms_addr [0x78]"). The ioctl
++    // runs in this process, so pass the address of our own buffer.
++    static uint64_t blob[EPDC_UPD_PARMS_SIZE / sizeof(uint64_t)];
++    drmModeAtomicReq *req;
++    static int logged_once = 0;
++    int ret;
++
++    if (epdc_enable_atomic(fd) != 0)
++        return -1;
++
++    memset(blob, 0, sizeof(blob));
++    blob[0] = (uint64_t)0 << 16;                 // left
++    blob[1] = (uint64_t)0 << 16;                 // top
++    blob[2] = (uint64_t)width << 16;             // width
++    blob[3] = (uint64_t)height << 16;            // height
++    blob[4] = 2;                                 // waveform_mode (GC16)
++    blob[5] = 0;                                 // update_mode
++    // A repeated marker can be treated as an already-applied update; bump it so
++    // every refresh request is distinct.
++    blob[6] = ++epdc_marker;                     // update_marker
++
++    req = drmModeAtomicAlloc();
++    if (!req)
++        return -1;
++    // Put the CRTC into the atomic state as well. sde_crtc_prepare_commit runs
++    // for the CRTCs present in a commit, and it is the function that re-arms the
++    // per-plane "EPDC update pending" flag which __sde_plane_atomic_update_epdc
++    // checks before it will touch the panel. The vendor's initial enable
++    // consumes and clears that flag, so without the CRTC in the request every
++    // later plane-only commit is silently ignored by the EPDC path.
++    //
++    // sde_drm_roi_v1 takes a user-space pointer; the vendor sets it to NULL to
++    // mean "full frame update". Passing a non-NULL integer makes
++    // _sde_crtc_set_roi_v1 fail with "failed to copy roi_v1 data" (-EINVAL),
++    // so explicitly request the full-frame (NULL) case.
++    if (crtc_id && crtc_active_prop)
++        drmModeAtomicAddProperty(req, crtc_id, crtc_active_prop, 0);
++    if (pp->fb_prop && plane_fb_id)
++        drmModeAtomicAddProperty(req, pp->plane_id, pp->fb_prop, plane_fb_id);
++    if (pp->crtc_prop)
++        drmModeAtomicAddProperty(req, pp->plane_id, pp->crtc_prop, crtc_id);
++    drmModeAtomicAddProperty(req, pp->plane_id, pp->parms_prop,
++                             (uint64_t)(uintptr_t)blob);
++    drmModeAtomicAddProperty(req, pp->plane_id, pp->cnt_prop, 1);
++    ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_NONBLOCK, NULL);
++    if (!logged_once) {
++        printf("drm: %s EPDC atomic request: crtc=%u ACTIVE=%u/%u "
++               "plane=%u FB_ID=%u/%u CRTC_ID=%u/%u PARMS=%u CNT=%u -> %d\n",
++                tag, crtc_id, crtc_active_prop, (uint32_t)crtc_active_prop,
++                pp->plane_id, pp->fb_prop, plane_fb_id,
++                pp->crtc_prop, crtc_id, pp->parms_prop, pp->cnt_prop, ret);
++        logged_once = 1;
++    }
++    drmModeAtomicFree(req);
++    return ret;
++}
++
+ static GRSurface* drm_init(minui_backend* backend __unused) {
+     drmModeRes *res = NULL;
+     uint32_t selected_mode;
+     char *dev_name;
+     int width, height;
+     int ret, i;
++    uint64_t drm_fd_cap = 0;
++
++    // Reuse the descriptor carried over from a previous stage if it is still
++    // open, so recovery keeps the single open handle the vendor EPDC thread
++    // relies on instead of opening a duplicate.
++    drm_fd = read_cached_fd();
++    if (drm_fd >= 0) {
++        printf("drm: reusing drm_fd %d from a previous stage\n", drm_fd);
++        drmGetCap(drm_fd, DRM_CAP_DUMB_BUFFER, &drm_fd_cap);
++        if (drm_fd_cap == 0) {
++            printf("drm: cached drm_fd %d lacks dumb buffers; reopening\n", drm_fd);
++            close(drm_fd);
++            drm_fd = -1;
++        } else {
++            res = drmModeGetResources(drm_fd);
++            if (!res) {
++                printf("drm: cached drm_fd %d gave no resources; reopening\n",
++                        drm_fd);
++                close(drm_fd);
++                drm_fd = -1;
++            } else {
++                goto have_device;
++            }
++        }
++    }
+ 
+     /* Consider DRM devices in order. */
+     for (i = 0; i < DRM_MAX_MINOR; i++) {
+@@ -406,11 +1644,80 @@
+         res = NULL;
+     }
+ 
++have_device:
+     if (drm_fd < 0 || res == NULL) {
+         perror("cannot find/open a drm device");
+         return NULL;
+     }
+ 
++    write_cached_fd(drm_fd);
++
++    // Enable atomic mode *before* any object is enumerated or committed.
++    //
++    // The kernel only publishes the generic mutable state properties ("ACTIVE"
++    // on a CRTC, "FB_ID"/"CRTC_ID" on a plane) to clients that opted into atomic
++    // commits. Enumerating first produced a request whose CRTC and plane state
++    // properties all had id 0, and sde_crtc_atomic_check then rejected the
++    // commit with -EINVAL before sde_crtc_prepare_commit could set the EPDC
++    // update flag - which is why the panel stayed blank even though SetCrtc and
++    // the page flip both returned 0.
++    if (epdc_enable_atomic(drm_fd) != 0)
++        printf("drm: atomic commits unavailable; EPDC refresh will be skipped\n");
++
++    ebc_init();
++
++    // Wait for the vendor EPDC pipeline to finish coming up before touching the
++    // CRTC.
++    //
++    // The onyx driver loads its waveform asynchronously and only then starts the
++    // EPDC thread that allocates the waveform framebuffer and sends the initial
++    // null frame. Measured on this device:
++    //
++    //   msm_drm_open (recovery)          2.435s
++    //   wait waveform_load_done ...      1.254s   (starts at kernel init)
++    //   wait waveform_load_done end.     4.597s   <- ~2.16s after the first open
++    //   mdss_mdp_epdc_thread: start!!    4.597s
++    //   msm_framebuffer_create_waveform  4.598s
++    //   send out null frame!!!           4.598s
++    //   sde_crtc_enable                  4.599s   <- succeeds
++    //
++    // A boot whose first SetCrtc ran at 2.47s (i.e. before the thread started)
++    // instead hit "DSI PLL not ready" and never sent DSI_CMD_SET_POST_ON, which is
++    // exactly the lit-backlight/frozen-panel symptom. The winning boot did not do
++    // anything smarter - it simply reached the CRTC later, after 4.6s.
++    //
++    // Recovery opens DRM very early, so wait explicitly rather than depending on
++    // incidental timing. After the wait the CRTC is expected to be already
++    // scanning out; the backend then only page-flips.
++    // Give the vendor EPDC pipeline time to finish before touching the CRTC.
++    //
++    // Earlier revisions polled drmModeGetResources()/drmModeGetCrtc() here for up
++    // to 5 s trying to detect the thread. On this device that actively hurt: the
++    // queries run while the driver is still bringing the panel up, and recovery
++    // aborted during "Starting the UI..." with the poll still in progress. The
++    // kernel log shows the thread itself is healthy and runs on a fixed schedule:
++    //
++    //   [4.597695] mdss_mdp_epdc_thread: start!!
++    //   [4.598597] mdss_mdp_epdc_send_null_frame: send out null frame!!!
++    //
++    // ~2.2 s after the first msm_drm_open, i.e. before recovery reaches here. A
++    // plain bounded sleep is enough and touches nothing:
++    {
++        printf("drm: waiting for the vendor EPDC pipeline (2500 ms)\n");
++        usleep(2500 * 1000);
++        printf("drm: EPDC wait done, continuing\n");
++        // The vendor thread enables crtc112 at ~4.85 s and its commit takes a
++        // moment to settle. A build that submitted the first SetCrtc only 0.24 s
++        // after that enable got -22 every time (src-split/pstate check), while the
++        // one build that submitted ~2.9 s later got 0. Wait a little longer before
++        // the first attempt so we do not collide with the vendor commit.
++        printf("drm: settling before the first CRTC commit (3000 ms)\n");
++        usleep(3000 * 1000);
++    }
++
++    printf("drm: POKEFIX-drm-select-v104\n");
++    dump_connector_candidates(drm_fd, res);
++
+     main_monitor_connector = find_main_monitor(drm_fd,
+             res, &selected_mode);
+ 
+@@ -421,6 +1728,12 @@
+         return NULL;
+     }
+ 
++    dump_object_properties(drm_fd, main_monitor_connector->connector_id,
++                           DRM_MODE_OBJECT_CONNECTOR);
++
++    dump_object_properties(drm_fd, main_monitor_connector->connector_id,
++                           DRM_MODE_OBJECT_CONNECTOR);
++
+     main_monitor_crtc = find_crtc_for_connector(drm_fd, res,
+                                                 main_monitor_connector);
+ 
+@@ -431,8 +1744,66 @@
+         return NULL;
+     }
+ 
+-    disable_non_main_crtcs(drm_fd,
+-                           res, main_monitor_crtc);
++    // Prefer the EPDC primary plane if the object exists at all.
++    {
++        drmModePlane *ep = drmModeGetPlane(drm_fd, EPDC_PRIMARY_PLANE_ID);
++        if (ep) {
++            printf("drm: EPDC primary plane %u reachable (crtc=%u fb=%u fmt=%u)\n",
++                    ep->plane_id, ep->crtc_id, ep->fb_id, ep->count_formats);
++            drmModeFreePlane(ep);
++            epdc_primary_plane_id = EPDC_PRIMARY_PLANE_ID;
++        } else {
++            printf("drm: EPDC primary plane %u unreachable\n",
++                    EPDC_PRIMARY_PLANE_ID);
++        }
++    }
++
++    dump_object_properties(drm_fd, main_monitor_crtc->crtc_id,
++                           DRM_MODE_OBJECT_CRTC);
++    {
++        drmModePlaneRes *pres = drmModeGetPlaneResources(drm_fd);
++        if (pres) {
++            for (uint32_t pi = 0; pi < pres->count_planes; pi++) {
++                drmModePlane *pl = drmModeGetPlane(drm_fd, pres->planes[pi]);
++                if (!pl)
++                    continue;
++                dump_object_properties(drm_fd, pl->plane_id,
++                                       DRM_MODE_OBJECT_PLANE);
++                drmModeFreePlane(pl);
++            }
++            drmModeFreePlaneResources(pres);
++        }
++    }
++
++    // Do NOT disable the other CRTC here.
++    //
++    // On the retail system the panel is driven by plane 49 on CRTC 112 while
++    // plane 65 sits on the dummy CRTC 75:
++    //   stock: plane 49 -> crtc 112 fb 126 | plane 65 -> crtc 75 fb 47
++    // Turning CRTC 75 off frees plane 65, and the following SetCrtc then binds
++    // plane 65 to CRTC 112 because plane 49 is not in the plane list. The panel
++    // keeps scanning plane 49, which is now unbound, so the screen stays blank:
++    //   ours:  plane 49 -> crtc 0        | plane 65 -> crtc 112 fb 118
++    // Leaving CRTC 75 alone preserves the vendor's plane topology.
++
++    // Do not touch the CRTC state.
++    //
++    // The vendor EPDC thread brings the panel up on its own a few milliseconds
++    // after the waveform finishes loading:
++    //
++    //   4.598456 msm_framebuffer_create_waveform (925876 bytes)
++    //   4.598462 send out null frame!!!
++    //   4.599829 sde_crtc_enable            <- the kernel itself
++    //   4.600633 dsi_panel_post_enable send cmd (POST_ON delivered)
++    //   4.601035 o_g_w(): vmalloc wf_lut[0] ...
++    //
++    // By the time recovery looks at the CRTC it is already scanning out, with a
++    // waveform-backed buffer attached. Issuing any SetCrtc here (with or without
++    // a preceding disable) makes recovery request a fresh modeset, which is what
++    // produced "DSI PLL ... not ready" and the frozen panel. The correct action is
++    // to leave it alone and only swap the framebuffer with a page flip.
++    printf("drm: leaving crtc %u to the vendor EPDC pipeline\n",
++            main_monitor_crtc->crtc_id);
+ 
+     main_monitor_crtc->mode = main_monitor_connector->modes[selected_mode];
+ 
+@@ -442,8 +1813,10 @@
+     drmModeFreeResources(res);
+ 
+     drm_surfaces[0] = drm_create_surface(width, height);
+-    drm_surfaces[1] = drm_create_surface(width, height);
+-    if (!drm_surfaces[0] || !drm_surfaces[1]) {
++    // Single scanout buffer: the EPDC cannot retire more than one outstanding
++    // flip, so a second buffer would only create never-completing commits.
++    drm_surfaces[1] = NULL;
++    if (!drm_surfaces[0]) {
+         drm_destroy_surface(drm_surfaces[0]);
+         drm_destroy_surface(drm_surfaces[1]);
+         drmModeFreeResources(res);
+@@ -475,35 +1848,347 @@
+ 
+     current_buffer = 0;
+ 
+-    drm_enable_crtc(drm_fd, main_monitor_crtc, drm_surfaces[1]);
++    // v87: if the panel is already driving the kernel's waveform framebuffer,
++    // adopt it instead of installing our own dumb buffer (our buffer has no
++    // buffer_fd, so the waveform engine refuses to refresh it).
++    if (epdc_primary_plane_id && epdc_adopt_waveform_fb() == 0) {
++        // Rebuild the local drawing view around the adopted buffer geometry.
++        draw_buf->width = drm_surfaces[0]->base.width;
++        draw_buf->height = drm_surfaces[0]->base.height;
++        draw_buf->row_bytes = drm_surfaces[0]->base.row_bytes;
++        draw_buf->pixel_bytes = 4;
++        free(draw_buf->data);
++        draw_buf->data = (unsigned char *)calloc(
++                (size_t)draw_buf->height * draw_buf->row_bytes, 1);
++        if (!draw_buf->data) {
++            printf("drm: v87 draw buffer alloc failed\n");
++            return NULL;
++        }
++        width = draw_buf->width;
++        height = draw_buf->height;
++        epdc_st.waveform_active = 1;
++
++        // v100: force one FB_ID transition on the scanout plane so the kernel
++        // runs sde_plane_atomic_set_property(FB_ID). That sets fb_change, which
++        // is the only route into __sde_plane_prepare_fb -> 
++        // msm_framebuffer_prepare_epdc() -> mdp_fb_info_update(), the sole writer
++        // of mdp_fb.buffer_fd. Without this the field stays at its init value -1
++        // and every 0x701d refresh is dropped.
++        if (epdc_primary_plane_id) {
++            int sp = drmModeSetPlane(drm_fd, epdc_primary_plane_id,
++                                     main_monitor_crtc->crtc_id,
++                                     drm_surfaces[0]->fb_id, 0,
++                                     0, 0, width, height,
++                                     0, 0, (uint32_t)width << 16,
++                                     (uint32_t)height << 16);
++            printf("drm: v100 SetPlane(%u, crtc %u, fb %u) -> %d\n",
++                    epdc_primary_plane_id, main_monitor_crtc->crtc_id,
++                    drm_surfaces[0]->fb_id, sp);
++        }
++
++        // v95: plane 65 must use the *submit* buffer geometry the vendor uses.
++        //
++        // sde_plane_rot_atomic_check rejects the commit with -E2BIG when the
++        // framebuffer width exceeds the plane's rotation limit (disassembled at
++        // 0xcc58c8: mov w22,#-7). Our 301x769 scanout buffer is used on CRTC 112;
++        // the vendor's submit plane (CRTC 75 / plane 65) runs a 304x768 buffer:
++        // msm_framebuffer_create_waveform() logs 933888 bytes there, and
++        // 304*768*4 == 933888.
++        {
++            struct drm_surface *submit = drm_create_surface(304, 768);
++            if (submit) {
++                memset(submit->base.data, 0xff,
++                       (size_t)submit->base.height * submit->base.row_bytes);
++                if (epdc_adopt_plane65(submit) == 0)
++                    printf("drm: v95 plane65 registered (304x768)\n");
++                else
++                    printf("drm: v95 plane65 registration failed\n");
++            }
++        }
++    }
++
++    // Do not issue a modeset at all.
++    //
++    // The vendor EPDC thread has already brought crtc112 up with a waveform
++    // framebuffer and sent its initial null frame. Every SetCrtc issued from here
++    // queues a commit that the driver cannot retire (no usable vsync), and the
++    // pending frame is what makes the *next* teardown abort:
++    //
++    //   sde_crtc_disable:4255 [sde error]crtc112 frame_pending5
++    //   init: Service 'recovery' ... received signal 6
++    //
++    // which restarts recovery every ~6 s. Writing into the existing scanout buffer
++    // is sufficient, so leave the CRTC untouched.
++    printf("drm: crtc %u state before first commit: buffer_id=%u mode_valid=%d\n",
++            main_monitor_crtc->crtc_id, main_monitor_crtc->buffer_id,
++            main_monitor_crtc->mode_valid);
++
++    // Put our buffer on screen with a single SetCrtc.
++    //
++    // drmModePageFlip() is rejected with EBUSY on this EPDC (an earlier build
++    // logged "initial page flip attempt .. returned -16" twenty times in a row),
++    // while drmModeSetCrtc() is accepted and returns 0. The teardown warning that
++    // looked like a side effect of SetCrtc
++    //
++    //   sde_crtc_disable:4255 [sde error]crtc112 frame_pendingN
++    //
++    // was a red herring: the query that actually aborted recovery was
++    // Keymaster.cpp's CHECK(serviceManager), fixed separately. So a single
++    // modeset here is the right way to install the framebuffer.
++    // The vendor thread enables crtc112 itself roughly 0.2 s before this point.
++    // An immediate modeset can collide with that in-flight commit and come back
++    // with
++    //   _sde_crtc_validate_src_split_order: invalid src split cfg, stage:0 left:65 right:49
++    //   sde_crtc_atomic_check: crtc112 failed pstate check -22
++    // so retry for a while until the CRTC state has settled.
++    // v84: one atomic commit replaces the (always failing) legacy SetCrtc.
++    //
++    // v87: when we adopted the kernel waveform framebuffer, the plane is already
++    // bound to it by the driver and our framebuffer is that very object, so no
++    // modeset is needed - re-adding FB_ID would be a no-op at best and the
++    // plane's CRTC_ID/ACTIVE churn risks resetting the EPDC state.
++    if (epdc_st.waveform_active) {
++        // v99: still issue a connector-carrying atomic commit. drm_epdc_update()
++        // fires for any request whose object type is a connector and sets
++        // drm_atomic_state+80; __sde_plane_atomic_update() then takes its EPDC
++        // branch and calls msm_framebuffer_prepare_epdc(), which is the only
++        // writer of mdp_fb.buffer_fd. Skipping every commit here (as v87 did)
++        // left buffer_fd at -1 for the whole session.
++        drmModeAtomicReq *req = drmModeAtomicAlloc();
++        ret = -1;
++        if (req) {
++            uint32_t prop = 0;
++            drmModeObjectProperties *op = drmModeObjectGetProperties(
++                    drm_fd, main_monitor_connector->connector_id,
++                    DRM_MODE_OBJECT_CONNECTOR);
++            if (op) {
++                for (uint32_t i = 0; i < op->count_props; i++) {
++                    drmModePropertyRes *pr = drmModeGetProperty(drm_fd,
++                                                               op->props[i]);
++                    if (pr && !strcmp(pr->name, "sde_drm_roi_v1"))
++                        prop = pr->prop_id;
++                    if (pr)
++                        drmModeFreeProperty(pr);
++                }
++                drmModeFreeObjectProperties(op);
++            }
++            if (prop) {
++                uint32_t crtc_roi = 0;
++                drmModeObjectProperties *cp = drmModeObjectGetProperties(
++                        drm_fd, main_monitor_crtc->crtc_id,
++                        DRM_MODE_OBJECT_CRTC);
++                if (cp) {
++                    for (uint32_t i = 0; i < cp->count_props; i++) {
++                        drmModePropertyRes *pr = drmModeGetProperty(
++                                drm_fd, cp->props[i]);
++                        if (pr && !strcmp(pr->name, "sde_drm_roi_v1"))
++                            crtc_roi = pr->prop_id;
++                        if (pr)
++                            drmModeFreeProperty(pr);
++                    }
++                    drmModeFreeObjectProperties(cp);
++                }
++                /* ROIs must be symmetric: both sides value 0 = full frame. */
++                if (crtc_roi)
++                    drmModeAtomicAddProperty(req, main_monitor_crtc->crtc_id,
++                                             crtc_roi, 0);
++                drmModeAtomicAddProperty(req,
++                                         main_monitor_connector->connector_id,
++                                         prop, 0);
++                ret = drmModeAtomicCommit(drm_fd, req,
++                                          DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
++                printf("drm: v99 banner commit (connector %u) -> %d\n",
++                        main_monitor_connector->connector_id, ret);
++            }
++            drmModeAtomicFree(req);
++        }
++    } else {
++        drmModeAtomicReq *req = epdc_build_modeset(drm_surfaces[0]);
++        ret = -1;
++        if (req) {
++            int attempt;
++            for (attempt = 0; attempt < 20; attempt++) {
++                ret = drmModeAtomicCommit(drm_fd, req,
++                                          DRM_MODE_ATOMIC_ALLOW_MODESET,
++                                          NULL);
++                if (ret == 0) {
++                    printf("drm: v84 atomic modeset ok after %d attempt(s) "
++                           "(crtc %u fb %u)\n", attempt + 1,
++                           main_monitor_crtc->crtc_id, drm_surfaces[0]->fb_id);
++                    epdc_st.ready = 1;
++                    break;
++                }
++                printf("drm: v84 atomic modeset attempt %d -> %d\n",
++                       attempt + 1, ret);
++                usleep(200 * 1000);
++            }
++            drmModeAtomicFree(req);
++        }
++        if (ret != 0)
++            printf("drm: v84 CRTC would not accept the framebuffer\n");
++    }
++
++    // Arm the EPDC update path with one CRTC power cycle.
++    //
++    // __sde_plane_atomic_update_epdc() only runs when the per-plane "EPDC update
++    // armed" byte (plane+1816) is set, and the kernel sets that byte from
++    // sde_crtc_reset_hw()/sde_crtc_handle_power_event() - i.e. from a CRTC power
++    // transition, not from an ordinary frame commit. Without this cycle every
++    // atomic commit we make is accepted, runs the prepare_commit_epdc hooks, and
++    // still never asks the waveform engine for an update - which is exactly what
++    // we observed (panel stays the vendor's blank white).
++    // v83: the old "EPDC arm cycle" disabled CRTC 112 (fb_id=0) and then tried
++    // to bring it back with drm_enable_crtc(). On this panel the disable
++    // succeeded (ret 0) but every re-enable was rejected with -22:
++    //
++    //   crtc 112 state before first commit: buffer_id=0 mode_valid=1
++    //   EPDC arm cycle disable=0 enable=-22
++    //
++    // i.e. the cycle itself is what turned a working CRTC into a dead one
++    // (mode_valid went 1 -> 0, DSI timing stopped, panel showed a blank white
++    // frame). The SetCrtc loop above already enables CRTC 112 with our
++    // framebuffer, which is exactly the retail topology, so never power-cycle it
++    // here.
++
++    // v84: do NOT call drmModeSetPlane() on the EPDC scanout plane.
++    //
++    // The atomic modeset above already installed our framebuffer on plane 49
++    // (CRTC_ID + FB_ID in the same commit that brought the DSI timing up). The
++    // legacy SetPlane path bypasses the atomic prepare_fb hook, so the waveform
++    // engine never learns the new buffer and every refresh then fails with
++    // "onyx_epdc_ext_buf_sync_with_fb(): error! p_mdp_fb->buffer_fd is -1".
++    // Keeping the plane bound through the atomic path is what lets
++    // msm_framebuffer_prepare_epdc() register buffer_fd at all.
++
++    // Planes only report their CRTC binding once the modeset has installed the
++    // framebuffer, so look for the EPDC update planes after SetCrtc.
++    {
++        drmModeObjectProperties *cp =
++                drmModeObjectGetProperties(drm_fd, main_monitor_crtc->crtc_id,
++                                           DRM_MODE_OBJECT_CRTC);
++        if (cp) {
++            for (uint32_t p = 0; p < cp->count_props; p++) {
++                drmModePropertyRes *pr = drmModeGetProperty(drm_fd, cp->props[p]);
++                if (!pr)
++                    continue;
++                // Take the generic atomic state properties only. sde_drm_roi_v1
++                // takes a pointer to a vendor ROI blob, and writing a plain
++                // integer there fails the ROI check with -EINVAL.
++                if (!strcmp(pr->name, "ACTIVE"))
++                    epdc_crtc_active_prop = pr->prop_id;
++                else if (!strcmp(pr->name, "MODE_ID")) {
++                    epdc_crtc_mode_prop = pr->prop_id;
++                    epdc_crtc_mode_blob = cp->prop_values[p];
++                }
++                drmModeFreeProperty(pr);
++            }
++            drmModeFreeObjectProperties(cp);
++        }
++        printf("drm: crtc %u ACTIVE prop=%u MODE_ID prop=%u\n",
++                main_monitor_crtc->crtc_id, epdc_crtc_active_prop,
++                epdc_crtc_mode_prop);
++    }
++
++    epdc_plane_count = find_epdc_planes(drm_fd, main_monitor_crtc->crtc_id,
++                                        epdc_planes,
++                                        sizeof(epdc_planes) / sizeof(epdc_planes[0]));
++    printf("drm: found %d EPDC update plane(s) on crtc %u\n",
++            epdc_plane_count, main_monitor_crtc->crtc_id);
++
++    if (system("/system/bin/poke5s-probe.sh /tmp/poke5s-probe-late.log") != 0)
++        printf("drm: probe script returned non-zero\n");
+ 
+     return draw_buf;
+ }
+ 
+ static GRSurface* drm_flip(minui_backend* backend __unused) {
++    // Submit every frame, but never let a failure poison the UI.
++    //
++    // v37 proved the path works on this device once the vendor EPDC commit has
++    // settled: "SetCrtc ... after 1 attempt(s)" and "first page flip returned 0",
++    // with signal 6 at 0. The previous revision then stopped submitting after the
++    // first frame, which would leave the panel showing only the splash.
++    //
++    // A page flip is the right per-frame operation now that the CRTC accepts
++    // commits. If it starts failing (for example EBUSY while a previous flip is
++    // still pending), keep the frame in memory and let the next flip retry;
++    // returning NULL is never allowed because that makes gr_draw NULL and hangs
++    // the UI permanently.
++    static int last_ret = 0;
+     int ret;
+-    memcpy(drm_surfaces[current_buffer]->base.data,
+-            draw_buf->data, draw_buf->height * draw_buf->row_bytes);
+ 
++    // v87: draw_buf is the UI's off-screen surface. The scanout target is
++    // drm_surfaces[0]->base.data, which after waveform adoption is the kernel
++    // waveform framebuffer itself. Copy the frame in, then refresh through
++    // /dev/ebc; that path needs no page flip at all (the plane already scans
++    // this exact buffer).
++    memcpy(drm_surfaces[0]->base.data,
++            draw_buf->data, draw_buf->height * draw_buf->row_bytes);
+ 
+-    ret = drmModePageFlip(drm_fd, main_monitor_crtc->crtc_id,
+-                          drm_surfaces[current_buffer]->fb_id, 0, NULL);
+-    if (ret < 0) {
+-        printf("drmModePageFlip failed ret=%d\n", ret);
+-        return NULL;
++    if (epdc_st.waveform_active) {
++        ret = 0;
++    } else {
++        ret = drmModePageFlip(drm_fd, main_monitor_crtc->crtc_id,
++                              drm_surfaces[0]->fb_id, 0, NULL);
++        if (ret != 0 && ret != last_ret)
++            printf("drm: per-frame page flip returned %d\n", ret);
++        last_ret = ret;
++    }
++
++    // The page flip only moves the scanout buffer; the panel changes when the
++    // EPDC waveform engine runs an update through /dev/ebc.
++    {
++        static int ebc_ret = 0;
++        int uret = epdc_atomic_frame(draw_buf->data, draw_buf->width,
++                                     draw_buf->height, draw_buf->row_bytes,
++                                     drm_surfaces[0]->fb_id, "frame");
++        if (uret != 0 && uret != ebc_ret)
++            printf("drm: atomic frame returned %d\n", uret);
++        ebc_ret = uret;
++
++        // Also push the frame through /dev/ebc: it is the refresh channel the
++        // retail system uses (surfaceflinger holds the same node), and on this
++        // panel the KMS commit alone never reaches the waveform engine.
++        {
++            static int e2 = 0;
++            int r2 = ebc_refresh(draw_buf->data, draw_buf->width,
++                                 draw_buf->height, draw_buf->row_bytes, "frame");
++            if (r2 != 0 && r2 != e2)
++                printf("drm: EBC refresh returned %d\n", r2);
++            e2 = r2;
++        }
+     }
+-    current_buffer = 1 - current_buffer;
+     return draw_buf;
+ }
+ 
+ static void drm_exit(minui_backend* backend __unused) {
+-    drm_disable_crtc(drm_fd, main_monitor_crtc);
++    // On Poke5S, do NOT tear down the DRM handle.
++    //
++    // Closing /dev/dri/card0 here calls msm_postclose -> msm_lastclose, which
++    // tears the driver down. Measured on this device, the vendor EPDC thread
++    // that owns the panel starts ~2.2s after the first DRM open and allocates
++    // the waveform framebuffer + sends the initial null frame while that fd is
++    // still open:
++    //
++    //   dmesg1 (panel works):  thread 4.598s, null frame 4.598s, lastclose 5.083s
++    //   dmesg3 (panel frozen): lastclose 3.553s, thread 4.598s, no null frame
++    //
++    // The fd close is therefore the discriminator: with it, the thread starts
++    // after the driver was torn down and never sends DSI_CMD_SET_POST_ON, leaving
++    // the backlight lit over a frozen panel. Keeping the handle open preserves the
++    // state the thread needs. Surfaces are still freed; the open fd is intentionally
++    // left for the next stage to reuse.
++    printf("drm: keeping drm_fd %d open for the vendor EPDC thread\n", drm_fd);
++
+     drm_destroy_surface(drm_surfaces[0]);
+     drm_destroy_surface(drm_surfaces[1]);
+-    drmModeFreeCrtc(main_monitor_crtc);
+-    drmModeFreeConnector(main_monitor_connector);
+-    close(drm_fd);
+-    drm_fd = -1;
++    if (main_monitor_crtc)
++        drmModeFreeCrtc(main_monitor_crtc);
++    if (main_monitor_connector)
++        drmModeFreeConnector(main_monitor_connector);
++    main_monitor_crtc = NULL;
++    main_monitor_connector = NULL;
++    // drm_fd intentionally stays open; deliberately not closed.
+ }
+ 
+ static minui_backend drm_backend = {

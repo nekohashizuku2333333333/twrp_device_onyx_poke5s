@@ -1,0 +1,20 @@
+diff --git a/hardware/interfaces/keymaster/4.1/support/Keymaster.cpp b/hardware/interfaces/keymaster/4.1/support/Keymaster.cpp
+index ea6604e..1f33e8c 100644
+--- a/hardware/interfaces/keymaster/4.1/support/Keymaster.cpp
++++ b/hardware/interfaces/keymaster/4.1/support/Keymaster.cpp
+@@ -122,7 +122,14 @@ void Keymaster::logIfKeymasterVendorError(ErrorCode ec) const {
+ 
+ Keymaster::KeymasterSet Keymaster::enumerateAvailableDevices() {
+     auto serviceManager = IServiceManager::getService();
+-    CHECK(serviceManager) << "Could not retrieve ServiceManager";
++    // In TWRP there is no servicemanager for hwbinder, so this CHECK used to
++    // abort the whole recovery process (SIGABRT -> init restart loop) the first
++    // time wrapped-key metadata decryption was attempted. Report "no HALs" instead
++    // so the caller fails cleanly and recovery keeps running.
++    if (!serviceManager) {
++        LOG(ERROR) << "Could not retrieve ServiceManager; reporting no Keymaster HALs";
++        return Keymaster::KeymasterSet{};
++    }
+ 
+     auto km4s = enumerateDevices<Keymaster4>(serviceManager);
+     auto km3s = enumerateDevices<Keymaster3>(serviceManager);

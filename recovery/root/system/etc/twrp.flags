@@ -1,0 +1,28 @@
+# TWRP-only flags, merged into /etc/recovery.fstab entries by
+# TWPartitionManager::Process_Fstab().
+#
+# Two uses:
+#   1. presentation + backup policy that has no place in a v2 fstab
+#   2. a second copy of the FBEv2 options, because TWRP re-reads these during
+#      decryption and would otherwise lose them if only fs_mgr parsed them.
+#
+# <mount_point> <fstype> <block_device> flags=...
+
+/system              ext4  /dev/block/bootdevice/by-name/system     flags=display="System";backup=0
+/system_ext          ext4  /dev/block/bootdevice/by-name/system_ext flags=display="System_Ext";backup=0
+/vendor              ext4  /dev/block/bootdevice/by-name/vendor     flags=display="Vendor";backup=0
+/product             ext4  /dev/block/bootdevice/by-name/product    flags=display="Product";backup=0
+
+/data                f2fs  /dev/block/bootdevice/by-name/userdata   flags=display="Data";backup=1;wipeingui;fileencryption=aes-256-xts:aes-256-cts:v2+emmc_optimized+wrappedkey_v0;metadata_encryption=aes-256-xts:wrappedkey_v0;keydirectory=/metadata/vold/metadata_encryption;wrappedkey;encryptable=footer
+/metadata            ext4  /dev/block/bootdevice/by-name/metadata   flags=display="Metadata";backup=0
+/persist             ext4  /dev/block/bootdevice/by-name/persist    flags=display="Persist";backup=0
+/onyxconfig          ext4  /dev/block/bootdevice/by-name/onyxconfig flags=display="Onyx_Config";backup=1
+
+/boot                emmc  /dev/block/bootdevice/by-name/boot       flags=display="Boot";backup=1;flashimg=1
+/misc                emmc  /dev/block/bootdevice/by-name/misc       flags=display="Misc";backup=0
+
+/modem               emmc  /dev/block/bootdevice/by-name/modem      flags=display="Modem";backup=1;flashimg=1
+/dsp                 ext4  /dev/block/bootdevice/by-name/dsp        flags=display="DSP";backup=0
+/bluetooth           vfat  /dev/block/bootdevice/by-name/bluetooth  flags=display="Bluetooth";backup=0
+
+/storage             ext4  /data/media                             flags=display="Internal Storage";storage;wipeingui;removable;usermrf

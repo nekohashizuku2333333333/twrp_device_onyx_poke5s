@@ -1,0 +1,11 @@
+# Import target for /init.recovery.qcom_decrypt.rc.
+#
+# device/qcom/twrp-common generates init.recovery.qcom_decrypt.rc with
+#     import /init.recovery.services.qcom_decrypt.rc
+# but no manifest project ships that file. The services are declared inline in
+# init.recovery.qcom_decrypt.rc (trimmed by service_cleanup.bash to the blobs
+# this device actually has), so this file must stay declaration-free. It just
+# keeps the import resolvable and documents which blobs are expected:
+#   system/bin/prepdecrypt.sh
+#   system/bin/qseecomd
+#   system/bin/android.hardware.keymaster@4.1-service-qti

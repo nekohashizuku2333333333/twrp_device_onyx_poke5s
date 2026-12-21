@@ -1,0 +1,89 @@
+--- a/partition.cpp
++++ b/partition.cpp
+@@ -679,6 +679,34 @@
+ 
+ #ifdef TW_INCLUDE_CRYPTO
+ 	Can_Be_Encrypted = true;
++
++	// Break the chicken-and-egg between decryption and the vendor crypto
++	// services on metadata-encrypted (FBEv2) devices.
++	//
++	// /init.recovery.qcom_decrypt.rc only starts prepdecrypt (-> crypto.ready=1
++	// -> qseecomd -> keymaster) when ro.crypto.state == "encrypted", but nothing
++	// set that property before recovery got far enough to decrypt - which needs
++	// keymaster. A keydirectory= on /data is proof the volume is encrypted, so
++	// publish the property as early as the fstab is parsed.
++	if (!Key_Directory.empty()) {
++		char crypto_state[PROPERTY_VALUE_MAX];
++		char crypto_type[PROPERTY_VALUE_MAX];
++		property_get("ro.crypto.state", crypto_state, "error");
++		if (strcmp(crypto_state, "error") == 0) {
++			property_set("ro.crypto.state", "encrypted");
++			LOGINFO("POKEFIX: set ro.crypto.state=encrypted from Key_Directory='%s'\n",
++					Key_Directory.c_str());
++		}
++		// prepdecrypt.sh exits with "Unknown decryption type or type not set"
++		// unless ro.crypto.type is already "file", which would leave crypto.ready
++		// unset and qseecomd/keymaster never started. A keydirectory= is by
++		// definition file-based encryption, so publish that too.
++		property_get("ro.crypto.type", crypto_type, "error");
++		if (strcmp(crypto_type, "error") == 0) {
++			property_set("ro.crypto.type", "file");
++			LOGINFO("POKEFIX: set ro.crypto.type=file from Key_Directory\n");
++		}
++	}
+ 	char crypto_blkdev[255];
+ 	property_get("ro.crypto.fs_crypto_blkdev", crypto_blkdev, "error");
+ 	if (strcmp(crypto_blkdev, "error") != 0) {
+@@ -692,6 +720,8 @@
+ 	} else if (!Mount(false)) {
+ 		if (Is_Present) {
+ 			DataManager::SetValue(FOX_ENCRYPTED_DEVICE, "1");
++			LOGINFO("POKEFIX: %s mount failed; Is_Present=1 Key_Directory='%s'\n",
++					Mount_Point.c_str(), Key_Directory.c_str());
+ 			if (Key_Directory.empty()) {
+ 				set_partition_data(Use_Original_Path ? Original_Path.c_str() : Actual_Block_Device.c_str(), Crypto_Key_Location.c_str(), Fstab_File_System.c_str());
+ 				if (cryptfs_check_footer() == 0) {
+@@ -718,6 +748,15 @@
+ 		} else if (Key_Directory.empty()) {
+ 			LOGERR("Primary block device '%s' for mount point '%s' is not present!\n",
+ 			Primary_Block_Device.c_str(), Mount_Point.c_str());
++		} else {
++			// Metadata-encrypted (FBEv2) volume whose block device could not be
++			// resolved yet. Still mark it encrypted so PartitionManager's
++			// Decrypt_Data() runs the metadata-decrypt path instead of silently
++			// leaving /data unmounted.
++			LOGINFO("POKEFIX: %s not present yet but Key_Directory='%s'; marking encrypted\n",
++					Mount_Point.c_str(), Key_Directory.c_str());
++			Is_Encrypted = true;
++			Is_Decrypted = false;
+ 		}
+ 	} else {
+ 		Set_FBE_Status();
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -423,6 +423,15 @@
+ void TWPartitionManager::Decrypt_Data() {
+ 	#ifdef TW_INCLUDE_CRYPTO
+ 	TWPartition* Decrypt_Data = Find_Partition_By_Path("/data");
++	LOGINFO("POKEFIX: crypto.state='%s' crypto.type='%s' crypto.ready='%s'\n",
++			android::base::GetProperty("ro.crypto.state", "(unset)").c_str(),
++			android::base::GetProperty("ro.crypto.type", "(unset)").c_str(),
++			android::base::GetProperty("crypto.ready", "(unset)").c_str());
++	LOGINFO("POKEFIX: Decrypt_Data entry: found=%d encrypted=%d decrypted=%d keydir='%s'\n",
++			Decrypt_Data != nullptr,
++			Decrypt_Data ? Decrypt_Data->Is_Encrypted : -1,
++			Decrypt_Data ? Decrypt_Data->Is_Decrypted : -1,
++			Decrypt_Data ? Decrypt_Data->Key_Directory.c_str() : "");
+ 	if (Decrypt_Data && Decrypt_Data->Is_Encrypted && !Decrypt_Data->Is_Decrypted) {
+ 		Set_Crypto_State();
+ 		TWPartition* Key_Directory_Partition = Find_Partition_By_Path(Decrypt_Data->Key_Directory);
+@@ -433,6 +442,8 @@
+ 			Set_Crypto_Type("file");
+ #ifdef TW_INCLUDE_FBE_METADATA_DECRYPT
+ #ifdef USE_FSCRYPT
++			LOGINFO("POKEFIX: calling fscrypt_mount_metadata_encrypted(dev='%s', mnt='%s')\n",
++					Decrypt_Data->Actual_Block_Device.c_str(), Decrypt_Data->Mount_Point.c_str());
+ 			if (fscrypt_mount_metadata_encrypted(Decrypt_Data->Actual_Block_Device, Decrypt_Data->Mount_Point, false)) {
+ 				std::string crypto_blkdev = android::base::GetProperty("ro.crypto.fs_crypto_blkdev", "error");
+ 				Decrypt_Data->Decrypted_Block_Device = crypto_blkdev;

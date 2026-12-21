@@ -1,0 +1,9 @@
+# Import target for /init.recovery.qcom_decrypt.fbe.rc.
+#
+# Same as init.recovery.services.qcom_decrypt.rc: the FBE rc imports this path,
+# no manifest project provides it, and the services live inline in the rc that
+# imports it. Keep this file declaration-free or init will see duplicate
+# service definitions.
+#   system/bin/android.hardware.gatekeeper@1.0-service-qti
+#   system/bin/keystore_auth
+#   system/bin/keystore
