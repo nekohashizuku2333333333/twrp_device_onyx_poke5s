@@ -1,5 +1,5 @@
 --- a/minuitwrp/graphics_drm.cpp	2026-12-16 18:12:50.744829417 +0800
-+++ b/minuitwrp/graphics_drm.cpp	2026-12-22 04:14:39.940366936 +0800
++++ b/minuitwrp/graphics_drm.cpp
 @@ -15,6 +15,7 @@
   */
  
@@ -605,7 +605,7 @@
                      drmModeRes *resources,
                      drmModeCrtc* main_crtc) {
      int i;
-@@ -357,10 +732,913 @@
+@@ -357,10 +732,1025 @@
  
          connector = drmModeGetConnector(fd, resources->connectors[i]);
          crtc = find_crtc_for_connector(fd, resources, connector);
@@ -706,6 +706,7 @@
 +    uint32_t waveform_fb;
 +    uint32_t waveform_w, waveform_h, waveform_pitch;
 +    int waveform_active;
++    uint32_t panel_fb;   // v106: 1024x758 AB24 fb bound to the scanout plane
 +};
 +
 +static struct epdc_atomic_state epdc_st;
@@ -736,6 +737,107 @@
 +// can map it (verified: fb 124/125/129 -> 301x769 pitch 1204). Therefore, instead
 +// of replacing the plane framebuffer, adopt the kernel's: map it, draw into it,
 +// keep the plane binding untouched, and let /dev/ebc refresh it.
++#define EBC_WIDTH   1024
++#define EBC_HEIGHT  758
++#define EBC_BPP     4
++
++// v106: create a 1024x758 AB24 framebuffer and bind it to the EPDC scanout
++// plane. The kernel's __sde_plane_atomic_update_epdc() compares the submitted
++// fb width/height against the *panel* geometry (1024x758 here) and rejects any
++// mismatch (0xcc0688-0xcc069c -> error branch 0xcc08e4). Our CRTC timing fb is
++// 301x769, so it never passes; a 1024x758 fb does (verified on device: AddFB2
++// returns 0 with fb_id 132, pitch 4096, size 3104768).
++static int epdc_install_panel_fb(void) {
++    struct drm_mode_create_dumb dumb;
++    struct drm_mode_map_dumb map_dumb;
++    uint32_t handles[4] = { 0, 0, 0, 0 };
++    uint32_t pitches[4] = { 0, 0, 0, 0 };
++    uint32_t offsets[4] = { 0, 0, 0, 0 };
++    uint32_t fb_id = 0;
++    void *map;
++    uint64_t size;
++
++    /* v109: the SDE pipe cannot scale, so the fb size must equal the CRTC mode
++     * (301x769). */
++    int fbw = EBC_WIDTH;
++    int fbh = EBC_HEIGHT;
++    memset(&dumb, 0, sizeof(dumb));
++    dumb.width = fbw;
++    dumb.height = fbh;
++    dumb.bpp = 32;
++    if (drmIoctl(drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) != 0) {
++        printf("drm: v109 CREATE_DUMB %dx%d failed (%s)\n",
++                fbw, fbh, strerror(errno));
++        return -1;
++    }
++    size = (uint64_t)dumb.pitch * dumb.height;
++    memset(&map_dumb, 0, sizeof(map_dumb));
++    map_dumb.handle = dumb.handle;
++    if (drmIoctl(drm_fd, DRM_IOCTL_MODE_MAP_DUMB, &map_dumb) != 0) {
++        printf("drm: v106 MAP_DUMB failed (%s)\n", strerror(errno));
++        goto fail_handle;
++    }
++    map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd,
++               map_dumb.offset);
++    if (map == MAP_FAILED) {
++        printf("drm: v106 mmap failed (%s)\n", strerror(errno));
++        goto fail_handle;
++    }
++    /* AB24 = ABGR8888 = 0x34324241, the format the kernel logs for its own
++     * waveform framebuffers ("(301x769@AB24) pixel_format[875708993]"). */
++    handles[0] = dumb.handle;
++    pitches[0] = dumb.pitch;
++    if (drmModeAddFB2(drm_fd, fbw, fbh, 0x34324241,
++                      handles, pitches, offsets, &fb_id, 0) != 0) {
++        printf("drm: v109 AddFB2 %dx%d failed (%s)\n",
++                fbw, fbh, strerror(errno));
++        munmap(map, size);
++        goto fail_handle;
++    }
++    printf("drm: v109 panel fb ready: fb %u %dx%d pitch %u size %llu at %p\n",
++            fb_id, fbw, fbh, dumb.pitch,
++            (unsigned long long)size, map);
++
++    /* Try to bind it to the scanout plane on the live CRTC. This is what makes
++     * the kernel run the EPDC update hook for a panel-sized fb and register
++     * buffer_fd / buffer_vaddr. */
++    if (epdc_primary_plane_id) {
++        /* v107: the framebuffer must be 1024x758 (that is what the EPDC update
++         * hook compares against), but the *destination* rectangle must stay
++         * inside the CRTC mode (301x769) or _sde_crtc_check_get_pstates rejects
++         * the commit with "-7 invalid vertical/horizontal destination". So the
++         * fb is panel-sized while the CRTC rect uses the mode size. */
++        /* v109: CRTC 112's registered primary is plane 65 (see
++         * crtc_init_with_planes log); plane 49 is only borrowed by the EPDC
++         * driver and cannot be programmed. src and dst are both the CRTC mode
++         * size because the pipe cannot scale. */
++        /* v111: do NOT reprogram any CRTC plane at init. Binding plane 65 to
++         * CRTC 112 succeeds but steals the scanout path the vendor EPDC thread
++         * set up, and TWRP then hangs before its first flip. Keep the vendor
++         * topology untouched; refresh goes through /dev/ebc only. */
++        printf("drm: v111 keeping vendor plane topology (fb %u %dx%d)\n",
++                fb_id, fbw, fbh);
++    }
++
++    /* Hand the drawing surface to this buffer so the UI lands where the kernel
++     * now scans from. */
++    drm_surfaces[0]->fb_id = fb_id;
++    drm_surfaces[0]->base.width = fbw;
++    drm_surfaces[0]->base.height = fbh;
++    drm_surfaces[0]->base.row_bytes = dumb.pitch;
++    drm_surfaces[0]->base.pixel_bytes = 4;
++    drm_surfaces[0]->base.data = (unsigned char *)map;
++    epdc_st.waveform_fb = fb_id;
++    epdc_st.waveform_w = fbw;
++    epdc_st.waveform_h = fbh;
++    epdc_st.waveform_pitch = dumb.pitch;
++    epdc_st.panel_fb = fb_id;
++    return 0;
++
++fail_handle:
++    return -1;
++}
++
 +static int epdc_adopt_waveform_fb(void) {
 +    drmModePlane *pl = drmModeGetPlane(drm_fd, epdc_primary_plane_id);
 +    struct drm_mode_map_dumb map_dumb;
@@ -1196,9 +1298,6 @@
 +// surfaceflinger maps from /dev/ebc and the rectangle it reports to
 +// update_to_display(). st_size on the node is 0, so the size comes from the
 +// geometry; the driver rejects any mapping that does not match it with EINVAL.
-+#define EBC_WIDTH   1024
-+#define EBC_HEIGHT  758
-+#define EBC_BPP     4
 +
 +static void ebc_init(void) {
 +    if (ebc_fd >= 0)
@@ -1245,13 +1344,26 @@
 +        unsigned char *dst = ebc_map;
 +        int x, y;
 +
++        /* v110: the EPDC works in 8-bit greyscale even though the mapped
++         * window is 4 bytes/pixel. Writing raw ABGR8888 makes every pixel
++         * resolve to one of the colour channels and the panel shows only black
++         * and white. Convert each source pixel to luma and replicate that single
++         * byte across all four lanes so whichever lane the driver samples, it
++         * gets the same grey value. */
 +        for (y = 0; y < EBC_HEIGHT; y++) {
-+            uint32_t *drow = (uint32_t *)(dst + (size_t)y * EBC_WIDTH * EBC_BPP);
++            uint8_t *drow = dst + (size_t)y * EBC_WIDTH * EBC_BPP;
 +            int sy = y * src_h / EBC_HEIGHT;
 +            const uint32_t *srow =
 +                    (const uint32_t *)(src + (size_t)sy * src_stride);
-+            for (x = 0; x < EBC_WIDTH; x++)
-+                drow[x] = srow[x * src_w / EBC_WIDTH];
++            for (x = 0; x < EBC_WIDTH; x++) {
++                uint32_t p = srow[x * src_w / EBC_WIDTH];
++                uint32_t r = p & 0xFF, g = (p >> 8) & 0xFF, b = (p >> 16) & 0xFF;
++                uint8_t gray = (uint8_t)((r * 77 + g * 150 + b * 29) >> 8);
++                drow[x * 4 + 0] = gray;
++                drow[x * 4 + 1] = gray;
++                drow[x * 4 + 2] = gray;
++                drow[x * 4 + 3] = gray;
++            }
 +        }
 +    }
 +
@@ -1521,7 +1633,7 @@
  }
  
  static GRSurface* drm_init(minui_backend* backend __unused) {
-@@ -369,6 +1647,31 @@
+@@ -369,6 +1759,31 @@
      char *dev_name;
      int width, height;
      int ret, i;
@@ -1553,7 +1665,7 @@
  
      /* Consider DRM devices in order. */
      for (i = 0; i < DRM_MAX_MINOR; i++) {
-@@ -406,11 +1709,80 @@
+@@ -406,11 +1821,80 @@
          res = NULL;
      }
  
@@ -1628,13 +1740,13 @@
 +        usleep(3000 * 1000);
 +    }
 +
-+    printf("drm: POKEFIX-drm-select-v105\n");
++    printf("drm: POKEFIX-drm-select-v111\n");
 +    dump_connector_candidates(drm_fd, res);
 +
      main_monitor_connector = find_main_monitor(drm_fd,
              res, &selected_mode);
  
-@@ -421,6 +1793,12 @@
+@@ -421,6 +1905,12 @@
          return NULL;
      }
  
@@ -1647,7 +1759,7 @@
      main_monitor_crtc = find_crtc_for_connector(drm_fd, res,
                                                  main_monitor_connector);
  
-@@ -431,8 +1809,66 @@
+@@ -431,8 +1921,66 @@
          return NULL;
      }
  
@@ -1716,7 +1828,7 @@
  
      main_monitor_crtc->mode = main_monitor_connector->modes[selected_mode];
  
-@@ -442,8 +1878,10 @@
+@@ -442,8 +1990,10 @@
      drmModeFreeResources(res);
  
      drm_surfaces[0] = drm_create_surface(width, height);
@@ -1729,15 +1841,34 @@
          drm_destroy_surface(drm_surfaces[0]);
          drm_destroy_surface(drm_surfaces[1]);
          drmModeFreeResources(res);
-@@ -475,35 +1913,347 @@
+@@ -475,35 +2025,388 @@
  
      current_buffer = 0;
  
 -    drm_enable_crtc(drm_fd, main_monitor_crtc, drm_surfaces[1]);
-+    // v87: if the panel is already driving the kernel's waveform framebuffer,
-+    // adopt it instead of installing our own dumb buffer (our buffer has no
-+    // buffer_fd, so the waveform engine refuses to refresh it).
-+    if (epdc_primary_plane_id && epdc_adopt_waveform_fb() == 0) {
++    // v106: FIRST try a panel-sized (1024x758) framebuffer. This is the only
++    // geometry the kernel's EPDC update hook accepts (it compares against the
++    // panel geometry, not the CRTC timing), and passing that check is what
++    // makes mdp_fb_info_update() register buffer_fd/buffer_vaddr so that
++    // onyx_epdc_ext_buf_sync_with_fb() converts 32bpp -> 8bpp instead of
++    // bailing out with "buffer_fd is -1".
++    if (epdc_primary_plane_id && epdc_install_panel_fb() == 0) {
++        draw_buf->width = EBC_WIDTH;
++        draw_buf->height = EBC_HEIGHT;
++        draw_buf->row_bytes = drm_surfaces[0]->base.row_bytes;
++        draw_buf->pixel_bytes = 4;
++        free(draw_buf->data);
++        draw_buf->data = (unsigned char *)calloc(
++                (size_t)draw_buf->height * draw_buf->row_bytes, 1);
++        if (!draw_buf->data) {
++            printf("drm: v106 draw buffer alloc failed\n");
++            return NULL;
++        }
++        width = draw_buf->width;
++        height = draw_buf->height;
++        epdc_st.waveform_active = 1;
++        printf("drm: v106 using 1024x758 panel fb (fb %u)\n", epdc_st.panel_fb);
++    } else if (epdc_primary_plane_id && epdc_adopt_waveform_fb() == 0) {
 +        // Rebuild the local drawing view around the adopted buffer geometry.
 +        draw_buf->width = drm_surfaces[0]->base.width;
 +        draw_buf->height = drm_surfaces[0]->base.height;
@@ -2010,8 +2141,30 @@
 +    // waveform framebuffer itself. Copy the frame in, then refresh through
 +    // /dev/ebc; that path needs no page flip at all (the plane already scans
 +    // this exact buffer).
-+    memcpy(drm_surfaces[0]->base.data,
-+            draw_buf->data, draw_buf->height * draw_buf->row_bytes);
++    // v106: draw_buf and the scanout surface now share the same 1024x758
++    // geometry, so a straight row copy is safe. Guard the size anyway in case a
++    // fallback path left them mismatched.
++    if (draw_buf->width == drm_surfaces[0]->base.width &&
++        draw_buf->height == drm_surfaces[0]->base.height &&
++        draw_buf->row_bytes == drm_surfaces[0]->base.row_bytes) {
++        memcpy(drm_surfaces[0]->base.data,
++                draw_buf->data, draw_buf->height * draw_buf->row_bytes);
++    } else {
++        /* Nearest-neighbour scale from draw_buf into the scanout buffer. */
++        int dw = drm_surfaces[0]->base.width;
++        int dh = drm_surfaces[0]->base.height;
++        size_t dst_pitch = drm_surfaces[0]->base.row_bytes;
++        unsigned char *dst = drm_surfaces[0]->base.data;
++        int x, y;
++        for (y = 0; y < dh; y++) {
++            uint32_t *drow = (uint32_t *)(dst + (size_t)y * dst_pitch);
++            int sy = y * draw_buf->height / dh;
++            const uint32_t *srow = (const uint32_t *)(draw_buf->data +
++                    (size_t)sy * draw_buf->row_bytes);
++            for (x = 0; x < dw; x++)
++                drow[x] = srow[x * draw_buf->width / dw];
++        }
++    }
  
 -    ret = drmModePageFlip(drm_fd, main_monitor_crtc->crtc_id,
 -                          drm_surfaces[current_buffer]->fb_id, 0, NULL);
