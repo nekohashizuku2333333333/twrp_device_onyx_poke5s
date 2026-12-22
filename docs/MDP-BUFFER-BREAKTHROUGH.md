@@ -118,3 +118,40 @@ vmalloc 缓冲**并填入 mdp_fb_primary：
 风险：改内核 init 路径，需谨慎 + EDL 兜底。这块代码比尺寸检查补丁复杂，
 需要在 init 函数里插入堆分配（空间可能不够，需 trampoline 或找现成的
 vmalloc 调用点复用）。
+
+---
+
+## v125/v126 实测（recovery）
+
+```
+v126 SetPlane(65, fb 127 301x769) -> -22     # 时序/冲突，重试仍失败
+v125 mdp_buffer: w=0 h=0 stride=0 vaddr=0xccb20020   # vaddr 有残留值但 w/h/stride=0
+v125 mdp_buffer mmap -> -1                    # 因此 mmap 失败
+```
+
+**结论**：recovery 里 `mdp_fb_primary` 的 w/h/stride 恒为 0，SetPlane(65) 因
+CRTC 状态冲突始终 -22（v109 那次成功是特定 fb/时序巧合，不可复现）。
+
+`mdp_fb_info_init`(0xd35f10) 只写 `+0`(fd=-1)、`+80`、`+168` 等，
+**从不写 `+8`(vaddr) `+24`(w) `+28`(h) `+32`(stride)**。这些字段只能由
+`mdp_fb_info_update`（经 prepare_epdc）填。
+
+## 若要继续，唯一确定可行的路
+
+**内核补丁**：让 `mdp_fb_info_init` 结束后（或在 mdp_buffer_open 时）
+直接为 `mdp_fb_primary` 提供 w/h/stride + 一块有效 vmalloc 缓冲的 vaddr。
+这样 `/dev/mdp_buffer_primary` 的 mmap 立刻可用，minui 写它即显示，
+完全不依赖 DRM plane。
+
+代价/风险：需要在内核里插入 vmalloc 分配 + 字段赋值。init 函数
+（0xd35f10）无空闲指令空间，需要：
+1. 找一处有 `vmalloc` 调用的现成函数改造复用，或
+2. 用 trampoline（把某段热补丁写入 BSS 空区跳转）
+风险：错误 = 不启动，需 EDL。属于"不计成本"范畴内可做，但要专门的
+内核补丁轮次，且需要极其谨慎的指令级编码验证。
+
+## 当前状态
+
+- v118：稳定可用基线（黑白、无崩溃），已长期验证
+- 真路径已彻底搞清：`/dev/mdp_buffer_primary` 是像素源，只差 recovery 里
+  把 mdp_fb_primary 填起来
