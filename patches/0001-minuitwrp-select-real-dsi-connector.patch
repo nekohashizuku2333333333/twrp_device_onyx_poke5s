@@ -544,14 +544,14 @@
 -                    (connector->count_modes > 0))
 -                return connector;
 +        if (!connector) continue;
-+
+ 
 +        if ((connector->connector_type != type) ||
 +                (connector->connection != DRM_MODE_CONNECTED) ||
 +                (connector->count_modes <= 0)) {
 +            drmModeFreeConnector(connector);
 +            continue;
 +        }
- 
++
 +        score = connector_panel_score(connector);
 +        if (score > best_score) {
 +            if (best) drmModeFreeConnector(best);
@@ -605,7 +605,7 @@
                      drmModeRes *resources,
                      drmModeCrtc* main_crtc) {
      int i;
-@@ -357,10 +732,1025 @@
+@@ -357,18 +732,1058 @@
  
          connector = drmModeGetConnector(fd, resources->connectors[i]);
          crtc = find_crtc_for_connector(fd, resources, connector);
@@ -617,9 +617,9 @@
 +            drmModeFreeConnector(connector);
 +        if (crtc)
 +            drmModeFreeCrtc(crtc);
-+    }
-+}
-+
+     }
+ }
+ 
 +
 +// ---- EPDC waveform update trigger (vendor mechanism) --------------------
 +//
@@ -1172,7 +1172,7 @@
 +    if (ret != 0) {
 +        printf("drm: DRM_CLIENT_CAP_ATOMIC failed (%d)\n", ret);
 +        return ret;
-     }
++    }
 +    epdc_atomic_ready = 1;
 +    return 0;
 +}
@@ -1630,10 +1630,11 @@
 +    }
 +    drmModeAtomicFree(req);
 +    return ret;
- }
- 
++}
++
  static GRSurface* drm_init(minui_backend* backend __unused) {
-@@ -369,6 +1759,31 @@
+     drmModeRes *res = NULL;
+     uint32_t selected_mode;
      char *dev_name;
      int width, height;
      int ret, i;
@@ -1740,7 +1741,7 @@
 +        usleep(3000 * 1000);
 +    }
 +
-+    printf("drm: POKEFIX-drm-select-v118\n");
++    printf("drm: POKEFIX-drm-select-v126\n");
 +    dump_connector_candidates(drm_fd, res);
 +
      main_monitor_connector = find_main_monitor(drm_fd,
@@ -1841,7 +1842,7 @@
          drm_destroy_surface(drm_surfaces[0]);
          drm_destroy_surface(drm_surfaces[1]);
          drmModeFreeResources(res);
-@@ -475,35 +2025,392 @@
+@@ -475,35 +2025,438 @@
  
      current_buffer = 0;
  
@@ -1905,6 +1906,52 @@
 +            printf("drm: v100 SetPlane(%u, crtc %u, fb %u) -> %d\n",
 +                    epdc_primary_plane_id, main_monitor_crtc->crtc_id,
 +                    drm_surfaces[0]->fb_id, sp);
++        }
++
++        /* v125: one-shot SetPlane(65) to populate mdp_fb_primary so
++         * /dev/mdp_buffer_primary becomes mappable. Cross-process one-shot via
++         * a /tmp flag. Probe mdp_buffer right after. */
++        {
++            FILE *rf = fopen("/tmp/.epdc_p65_reg", "r");
++            int already = (rf != NULL);
++            if (rf) fclose(rf);
++            if (!already) {
++                struct drm_surface *p65fb = drm_create_surface(width, height);
++                int ok = 0;
++                if (p65fb) {
++                    int r = drmModeSetPlane(drm_fd, 65,
++                            main_monitor_crtc->crtc_id, p65fb->fb_id, 0,
++                            0, 0, width, height, 0, 0,
++                            (uint32_t)width << 16, (uint32_t)height << 16);
++                    printf("drm: v126 SetPlane(65, fb %u %dx%d) -> %d\n",
++                            p65fb->fb_id, width, height, r);
++                    if (r == 0) {
++                        ok = 1;
++                        FILE *wf = fopen("/tmp/.epdc_p65_reg", "w");
++                        if (wf) fclose(wf);
++                        int rr = drmModeSetPlane(drm_fd, 65, 0,0,0,0,0,0,0,0,0,0,0);
++                        printf("drm: v126 unbind65 -> %d\n", rr);
++                    } else {
++                        printf("drm: v126 SetPlane failed, will retry next init\n");
++                    }
++                }
++                int mf = open("/dev/mdp_buffer_primary", O_RDWR);
++                if (mf >= 0) {
++                    struct { uint32_t vlo,w,h,stride; } info = {0,0,0,0};
++                    drmIoctl(mf, 0x7000, &info);
++                    printf("drm: v125 mdp_buffer: w=%u h=%u stride=%u vaddr=0x%x\n",
++                            info.w, info.h, info.stride, info.vlo);
++                    long mm = (long)mmap(NULL, (size_t)1024*758*4,
++                            PROT_READ|PROT_WRITE, MAP_SHARED, mf, 0);
++                    printf("drm: v125 mdp_buffer mmap -> %ld\n", mm);
++                    if (mm > 0) munmap((void*)mm, (size_t)1024*758*4);
++                    close(mf);
++                } else {
++                    printf("drm: v125 mdp_buffer open failed\n");
++                }
++            } else {
++                printf("drm: v125 skip (already registered)\n");
++            }
 +        }
 +
 +        // v95: plane 65 must use the *submit* buffer geometry the vendor uses.
