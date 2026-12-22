@@ -9,6 +9,9 @@ OrangeFox-Unofficial-Poke5S.zip
 OrangeFox-Unofficial-Poke5S.zip.md5
 original/
 
+# Kernel backup (pristine pre-patch kernel; regenerate with the patch script)
+prebuilt/kernel.bak
+
 # Local tool binaries (sources live in tools/)
 tools/ebc_*
 tools/modeset_test
