@@ -544,14 +544,14 @@
 -                    (connector->count_modes > 0))
 -                return connector;
 +        if (!connector) continue;
-+
+ 
 +        if ((connector->connector_type != type) ||
 +                (connector->connection != DRM_MODE_CONNECTED) ||
 +                (connector->count_modes <= 0)) {
 +            drmModeFreeConnector(connector);
 +            continue;
 +        }
- 
++
 +        score = connector_panel_score(connector);
 +        if (score > best_score) {
 +            if (best) drmModeFreeConnector(best);
@@ -605,7 +605,7 @@
                      drmModeRes *resources,
                      drmModeCrtc* main_crtc) {
      int i;
-@@ -357,10 +732,1025 @@
+@@ -357,10 +732,1049 @@
  
          connector = drmModeGetConnector(fd, resources->connectors[i]);
          crtc = find_crtc_for_connector(fd, resources, connector);
@@ -1172,7 +1172,7 @@
 +    if (ret != 0) {
 +        printf("drm: DRM_CLIENT_CAP_ATOMIC failed (%d)\n", ret);
 +        return ret;
-     }
++    }
 +    epdc_atomic_ready = 1;
 +    return 0;
 +}
@@ -1406,7 +1406,7 @@
 +    if (!logged) {
 +        printf("drm: %s EBC refresh ok (marker %u)\n", tag, u.marker);
 +        logged = 1;
-+    }
+     }
 +    ebc_last_err = 0;
 +    return 0;
 +}
@@ -1546,11 +1546,35 @@
 +    // drm_epdc_update() runs for any commit that carries a connector object and
 +    // sets atomic_state->drm_update, which is what makes sde_plane_prepare_fb
 +    // take the EPDC branch and register buffer_fd with the waveform engine.
++    /* v119: put the EPDC descriptor on the plane that actually scans (49 is
++     * kernel-private; its EPDC props still resolve by id). Also try to bind
++     * plane 65 to the adopted fb129 so prepare_fb runs — FB_ID only, no
++     * CRTC_ID, to avoid the second-primary pstate conflict. */
 +    drmModeAtomicAddProperty(req, epdc_primary_plane_id,
 +                             epdc_st.plane_parms_prop,
 +                             (uint64_t)(uintptr_t)parms);
 +    drmModeAtomicAddProperty(req, epdc_primary_plane_id,
 +                             epdc_st.plane_cnt_prop, 1);
++    {
++        static uint32_t p65fb = 0; static int inited = 0;
++        if (!inited) {
++            drmModeObjectProperties *op = drmModeObjectGetProperties(
++                    drm_fd, 65, DRM_MODE_OBJECT_PLANE);
++            if (op) {
++                for (uint32_t i = 0; i < op->count_props; i++) {
++                    drmModePropertyRes *pr = drmModeGetProperty(drm_fd, op->props[i]);
++                    if (pr && !strcmp(pr->name, "FB_ID")) p65fb = pr->prop_id;
++                    if (pr) drmModeFreeProperty(pr);
++                }
++                drmModeFreeObjectProperties(op);
++            }
++            printf("drm: v119 plane65 FB_ID prop=%u (fb129=%u)\n", p65fb,
++                    epdc_st.waveform_fb);
++            inited = 1;
++        }
++        if (p65fb && epdc_st.waveform_fb)
++            drmModeAtomicAddProperty(req, 65, p65fb, epdc_st.waveform_fb);
++    }
 +
 +    ret = drmModeAtomicCommit(drm_fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
 +    if (!logged || ret != 0) {
@@ -1633,7 +1657,7 @@
  }
  
  static GRSurface* drm_init(minui_backend* backend __unused) {
-@@ -369,6 +1759,31 @@
+@@ -369,6 +1783,31 @@
      char *dev_name;
      int width, height;
      int ret, i;
@@ -1665,7 +1689,7 @@
  
      /* Consider DRM devices in order. */
      for (i = 0; i < DRM_MAX_MINOR; i++) {
-@@ -406,11 +1821,80 @@
+@@ -406,11 +1845,80 @@
          res = NULL;
      }
  
@@ -1740,13 +1764,13 @@
 +        usleep(3000 * 1000);
 +    }
 +
-+    printf("drm: POKEFIX-drm-select-v111\n");
++    printf("drm: POKEFIX-drm-select-v119\n");
 +    dump_connector_candidates(drm_fd, res);
 +
      main_monitor_connector = find_main_monitor(drm_fd,
              res, &selected_mode);
  
-@@ -421,6 +1905,12 @@
+@@ -421,6 +1929,12 @@
          return NULL;
      }
  
@@ -1759,7 +1783,7 @@
      main_monitor_crtc = find_crtc_for_connector(drm_fd, res,
                                                  main_monitor_connector);
  
-@@ -431,8 +1921,66 @@
+@@ -431,8 +1945,66 @@
          return NULL;
      }
  
@@ -1828,7 +1852,7 @@
  
      main_monitor_crtc->mode = main_monitor_connector->modes[selected_mode];
  
-@@ -442,8 +1990,10 @@
+@@ -442,8 +2014,10 @@
      drmModeFreeResources(res);
  
      drm_surfaces[0] = drm_create_surface(width, height);
@@ -1841,7 +1865,7 @@
          drm_destroy_surface(drm_surfaces[0]);
          drm_destroy_surface(drm_surfaces[1]);
          drmModeFreeResources(res);
-@@ -475,35 +2025,388 @@
+@@ -475,35 +2049,392 @@
  
      current_buffer = 0;
  
@@ -1852,7 +1876,8 @@
 +    // makes mdp_fb_info_update() register buffer_fd/buffer_vaddr so that
 +    // onyx_epdc_ext_buf_sync_with_fb() converts 32bpp -> 8bpp instead of
 +    // bailing out with "buffer_fd is -1".
-+    if (epdc_primary_plane_id && epdc_install_panel_fb() == 0) {
++    /* v117: disabled - see v118 note below */
++    if (0 && epdc_primary_plane_id && epdc_install_panel_fb() == 0) {
 +        draw_buf->width = EBC_WIDTH;
 +        draw_buf->height = EBC_HEIGHT;
 +        draw_buf->row_bytes = drm_surfaces[0]->base.row_bytes;
@@ -1869,6 +1894,9 @@
 +        epdc_st.waveform_active = 1;
 +        printf("drm: v106 using 1024x758 panel fb (fb %u)\n", epdc_st.panel_fb);
 +    } else if (epdc_primary_plane_id && epdc_adopt_waveform_fb() == 0) {
++        /* v118: adopt the kernel waveform fb (301x769) that plane 49 actually
++         * scans. fb 129 measured 301x769 pitch 1204 - this IS the panel-scanned
++         * buffer, so drawing here is what the panel shows. */
 +        // Rebuild the local drawing view around the adopted buffer geometry.
 +        draw_buf->width = drm_surfaces[0]->base.width;
 +        draw_buf->height = drm_surfaces[0]->base.height;
